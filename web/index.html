@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>STEP — RV32I 流水线模拟器</title>
+  <link rel="icon" href="/assets/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <div class="brand"><img src="/assets/logo.svg" alt="STEP" height="48"></div>
+      <nav class="segments tabs" role="tablist" aria-label="模拟器视图">
+        <button id="tab-datapath" type="button" role="tab" aria-selected="true" aria-controls="panel-datapath">数据通路</button>
+        <button id="tab-pipeline" type="button" role="tab" aria-selected="false" aria-controls="panel-pipeline" tabindex="-1">流水线与指标</button>
+        <button id="tab-registers" type="button" role="tab" aria-selected="false" aria-controls="panel-registers" tabindex="-1">寄存器与内存</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="workbench">
+    <aside class="stack" aria-label="工作台控件">
+      <section class="card editor-card" aria-labelledby="editor-title">
+        <div class="card-heading">
+          <h2 id="editor-title">程序编辑器</h2>
+          <div id="editor-tabs" class="segments" role="tablist" aria-label="程序编辑视图">
+            <button id="tab-c" type="button" role="tab" aria-selected="true" aria-controls="editor-panel" data-mode="c">C 源代码</button>
+            <button id="tab-asm" type="button" role="tab" aria-selected="false" aria-controls="editor-panel" data-mode="asm" tabindex="-1">手写汇编</button>
+            <button id="tab-disassembly" type="button" role="tab" aria-selected="false" aria-controls="editor-panel" data-mode="disassembly" tabindex="-1" hidden>反汇编</button>
+          </div>
+        </div>
+        <div id="editor-panel" role="tabpanel" aria-labelledby="tab-c">
+          <div class="editor">
+            <div id="gutter" class="gutter" role="group" aria-label="行号"><div id="gutter-lines"></div></div>
+            <div class="editor-input">
+              <div id="if-line" class="line-marker" aria-hidden="true" hidden></div>
+              <div id="error-line" class="line-marker error-line" aria-hidden="true" hidden></div>
+              <textarea id="source" wrap="off" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" aria-label="C 源代码" aria-describedby="editor-hint assembly-error"></textarea>
+            </div>
+          </div>
+          <p id="editor-hint" class="editor-hint muted">编译并装载后，可在反汇编视图中设置断点。</p>
+          <div id="assembly-error" class="assembly-error" role="alert" hidden>
+            <button id="error-location" type="button" class="text-button" hidden></button><span id="error-text"></span>
+            <pre id="compiler-diagnostics" class="console-text" aria-label="GCC 诊断输出" tabindex="0" hidden></pre>
+          </div>
+          <div class="card-footer editor-actions">
+            <input id="import-file" type="file" accept=".c,.s,.asm" hidden>
+            <button id="import" type="button">导入文件</button>
+            <button id="load" type="button" class="primary">编译并装载</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="card padded" aria-labelledby="execution-title">
+        <div class="section-heading"><h2 id="execution-title">执行控制</h2></div>
+        <form id="run-form">
+          <div class="setting-row">
+            <label for="execution-mode">执行模式</label>
+            <select id="execution-mode">
+              <option value="step">单步</option>
+              <option value="multi">多步</option>
+              <option value="auto">自动运行</option>
+            </select>
+          </div>
+          <div id="cycle-setting" class="setting-row" hidden>
+            <label for="cycles">每次执行的周期数</label>
+            <input id="cycles" type="number" min="1" max="100000" step="1" value="10" required disabled>
+          </div>
+          <div id="speed-setting" class="setting-row" hidden>
+            <label for="auto-speed">速度（周期/秒）</label>
+            <input id="auto-speed" type="number" min="0.5" max="20" step="any" value="2" required disabled>
+          </div>
+          <div class="execution-buttons">
+            <button id="reset" type="button" disabled>重置</button>
+            <button id="run-all" type="button" disabled>运行至结束</button>
+            <button id="execute" type="submit" class="primary" disabled>执行单步</button>
+          </div>
+        </form>
+        <p id="execution-status" class="execution-status mono" role="status">正在连接模拟器…</p>
+        <p id="action-error" class="action-error" role="alert" hidden></p>
+      </section>
+
+      <section id="c-output" class="card padded" aria-labelledby="output-title" hidden>
+        <div class="section-heading"><h2 id="output-title">C 程序输出</h2><p id="exit-code" class="mono muted" role="status">返回码：—</p></div>
+        <p id="output-empty" class="muted">暂无输出。</p>
+        <pre id="program-output" class="console-text" aria-label="程序输出" tabindex="0" hidden></pre>
+        <p id="output-truncated" class="muted" hidden>输出过长，已截断。</p>
+      </section>
+
+      <section class="card padded" aria-labelledby="architecture-title">
+        <div class="section-heading"><h2 id="architecture-title">微架构</h2></div>
+        <div class="setting-row">
+          <label for="forwarding">数据前递</label>
+          <select id="forwarding" disabled><option value="true">开启</option><option value="false">关闭</option></select>
+        </div>
+        <div class="setting-row">
+          <label for="predictor">分支预测</label>
+          <select id="predictor" disabled>
+            <option value="not-taken">静态：不跳转</option><option value="taken">静态：跳转</option><option value="bht">两位动态预测（BHT）</option>
+          </select>
+        </div>
+      </section>
+
+      <section class="card padded diagnosis" aria-labelledby="diagnosis-title">
+        <div class="section-heading"><h2 id="diagnosis-title">最近的冒险诊断</h2></div>
+        <p id="latest-diagnosis" class="muted" lang="zh-CN" aria-live="polite">暂无冒险事件。</p>
+      </section>
+    </aside>
+
+    <section id="panel-datapath" class="stack" role="tabpanel" aria-labelledby="tab-datapath" tabindex="0">
+      <section id="diagram-card" class="card" aria-labelledby="datapath-title">
+        <div class="card-heading">
+          <h2 id="datapath-title">数据通路</h2>
+          <div class="diagram-controls">
+            <p id="diagram-cycle" class="mono muted">周期 0</p>
+            <button id="diagram-fit" type="button" aria-controls="diagram-scroll" aria-pressed="false">适应宽度</button>
+            <button id="diagram-pause" type="button" class="primary" hidden>暂停</button>
+          </div>
+        </div>
+        <div id="diagram-scroll" class="diagram-scroll scroll-region" tabindex="0" role="region" aria-label="五级流水线数据通路">
+          <ol class="stage-summary" aria-label="本周期各阶段的指令">
+            <li data-stage="IF">
+              <p class="stage-name"><b class="mono">IF</b>取指</p>
+              <p class="stage-instruction mono">空闲</p>
+              <p class="stage-detail mono"></p>
+            </li>
+            <li data-stage="ID">
+              <p class="stage-name"><b class="mono">ID</b>译码</p>
+              <p class="stage-instruction mono">空闲</p>
+              <p class="stage-detail mono"></p>
+            </li>
+            <li data-stage="EX">
+              <p class="stage-name"><b class="mono">EX</b>执行</p>
+              <p class="stage-instruction mono">空闲</p>
+              <p class="stage-detail mono"></p>
+            </li>
+            <li data-stage="MEM">
+              <p class="stage-name"><b class="mono">MEM</b>访存</p>
+              <p class="stage-instruction mono">空闲</p>
+              <p class="stage-detail mono"></p>
+            </li>
+            <li data-stage="WB">
+              <p class="stage-name"><b class="mono">WB</b>写回</p>
+              <p class="stage-instruction mono">空闲</p>
+              <p class="stage-detail mono"></p>
+            </li>
+          </ol>
+          <svg id="datapath" viewBox="0 64 1200 456" width="1200" height="456" role="group" aria-labelledby="svg-title">
+            <title id="svg-title">RV32I 五级流水线数据通路</title>
+            <defs>
+              <marker id="arrow" viewBox="0 0 8 8" markerWidth="7" markerHeight="7" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#9a978d"/></marker>
+              <marker id="arrow-active" viewBox="0 0 8 8" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#2563EB"/></marker>
+              <marker id="arrow-forward" viewBox="0 0 8 8" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#EA580C"/></marker>
+              <marker id="arrow-hazard" viewBox="0 0 8 8" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#DC2626"/></marker>
+            </defs>
+            <g class="stage-bands" aria-hidden="true">
+              <rect x="0" width="240" height="520"/><rect x="240" width="240" height="520"/>
+              <rect x="480" width="240" height="520"/><rect x="720" width="240" height="520"/><rect x="960" width="240" height="520"/>
+              <path class="stage-dividers" d="M240 0 V520 M480 0 V520 M720 0 V520 M960 0 V520 M0 64 H1200"/>
+            </g>
+            <g class="wires" aria-hidden="true">
+              <path id="wire-pc-imem" d="M100 170 H126"/>
+              <path id="wire-imem-ifid" d="M218 170 H263"/>
+              <path id="wire-ifid-reg" d="M320 154 H334 V119 H347"/>
+              <path id="wire-ifid-imm" d="M320 190 H334 V202 H347"/>
+              <path id="wire-reg-idex" d="M457 112 H475 V158 H501"/>
+              <path id="wire-imm-idex" d="M457 202 H501"/>
+              <path id="wire-idex-alu" d="M558 172 H591"/>
+              <path id="wire-idex-branch" d="M539 226 V282 H591"/>
+              <path id="wire-alu-exmem" d="M695 170 H741"/>
+              <path id="wire-exmem-dmem" d="M809 170 H837"/>
+              <path id="wire-mem-wb" d="M930 170 H979"/>
+              <path id="wire-exmem-memwb" d="M809 212 H823 V110 H953 V200 H979"/>
+              <path id="wire-memwb-mux" d="M1047 170 H1073"/>
+              <path id="wire-wb-reg" class="feedback" d="M1123 200 V462 H465 V132 H457"/>
+              <path id="wire-fwd-ex-a" class="forwarding-wire" d="M762 226 V340 H571 V153 H591"/>
+              <path id="wire-fwd-ex-b" class="forwarding-wire" d="M775 226 V356 H566 V189 H591"/>
+              <path id="wire-fwd-mem-a" class="forwarding-wire" d="M1004 226 V375 H581 V162 H591"/>
+              <path id="wire-fwd-mem-b" class="forwarding-wire" d="M1018 226 V391 H576 V197 H591"/>
+              <path id="wire-branch-pc" class="feedback" d="M628 310 V424 H64 V198"/>
+              <path id="wire-hazard-ifid" class="feedback" d="M370 326 V270 H291 V210"/>
+              <path id="wire-hazard-idex" class="feedback" d="M449 346 H511 V226"/>
+            </g>
+            <g class="hardware">
+              <g class="block" id="block-pc"><rect x="28" y="142" width="72" height="56" rx="7"/><text x="64" y="176">PC</text></g>
+              <g class="block" id="block-imem"><rect x="126" y="142" width="92" height="56" rx="7"/><text x="172" y="176">IMEM</text></g>
+              <g class="block latch selected" data-latch="IF/ID" tabindex="0" role="button" aria-label="查看 IF/ID 流水线寄存器" aria-controls="latch-inspector" aria-pressed="true"><rect x="263" y="129" width="57" height="81" rx="7"/><text x="291.5" y="175">IF/ID</text></g>
+              <g class="block" id="block-reg"><rect x="347" y="90" width="110" height="60" rx="7"/><text x="402" y="126">寄存器堆</text></g>
+              <g class="block" id="block-imm"><rect x="347" y="173" width="110" height="57" rx="7"/><text x="402" y="208">立即数生成</text></g>
+              <g class="block" id="block-hazard"><rect x="321" y="326" width="128" height="59" rx="7"/><text x="385" y="351">前递 /<tspan x="385" dy="21">冒险检测单元</tspan></text></g>
+              <g class="block latch" data-latch="ID/EX" tabindex="0" role="button" aria-label="查看 ID/EX 流水线寄存器" aria-controls="latch-inspector" aria-pressed="false"><rect x="501" y="138" width="57" height="88" rx="7"/><text x="529.5" y="188">ID/EX</text></g>
+              <g class="block" id="block-alu"><rect x="591" y="142" width="104" height="58" rx="7"/><text x="643" y="177">ALU</text></g>
+              <g class="block" id="block-branch"><rect x="591" y="254" width="104" height="56" rx="7"/><text x="643" y="288">分支单元</text></g>
+              <g class="block latch" data-latch="EX/MEM" tabindex="0" role="button" aria-label="查看 EX/MEM 流水线寄存器" aria-controls="latch-inspector" aria-pressed="false"><rect x="741" y="138" width="68" height="88" rx="7"/><text x="775" y="188">EX/MEM</text></g>
+              <g class="block" id="block-dmem"><rect x="837" y="142" width="93" height="58" rx="7"/><text x="883.5" y="177">DMEM</text></g>
+              <g class="block latch" data-latch="MEM/WB" tabindex="0" role="button" aria-label="查看 MEM/WB 流水线寄存器" aria-controls="latch-inspector" aria-pressed="false"><rect x="979" y="138" width="68" height="88" rx="7"/><text x="1013" y="188">MEM/WB</text></g>
+              <g class="block" id="block-mux"><rect x="1073" y="142" width="99" height="58" rx="7"/><text x="1122.5" y="177">WB MUX</text></g>
+            </g>
+          </svg>
+        </div>
+        <ul class="card-footer diagram-legend" aria-label="连线状态">
+          <li><i class="legend-line active" aria-hidden="true"></i>活动通路</li>
+          <li><i class="legend-line forward" aria-hidden="true"></i>数据前递</li>
+          <li><i class="legend-line hazard" aria-hidden="true"></i>停顿 / 冲刷</li>
+        </ul>
+      </section>
+      <section id="latch-inspector" class="card padded" aria-labelledby="latch-title">
+        <div class="section-heading"><h2 id="latch-title" aria-live="polite">IF/ID 寄存器详情</h2><p id="latch-cycle" class="mono muted">周期 0 结束后</p></div>
+        <p id="latch-empty" class="muted">流水线寄存器为空。</p>
+        <p id="latch-instruction" class="latch-instruction mono" hidden></p>
+        <dl id="latch-values" class="latch-values" hidden></dl>
+      </section>
+    </section>
+
+    <section id="panel-pipeline" class="stack" role="tabpanel" aria-labelledby="tab-pipeline" tabindex="0" hidden>
+      <section class="card padded" aria-labelledby="metrics-title">
+        <div class="section-heading"><h2 id="metrics-title">流水线与指标</h2></div>
+        <dl id="metrics" class="metric-grid"></dl>
+      </section>
+      <section class="card padded" aria-labelledby="baseline-title">
+        <div class="section-heading"><h2 id="baseline-title">基准对比</h2><button id="pin-baseline" type="button" disabled>设为基准</button></div>
+        <p id="baseline-empty" class="muted">尚未设置基准。</p>
+        <div id="baseline-details" hidden>
+          <dl id="baseline-config" class="comparison-config"></dl>
+          <div class="scroll-region comparison-scroll" tabindex="0" role="region" aria-label="基准对比表">
+            <table class="comparison-table" aria-labelledby="baseline-title"><thead><tr><th scope="col">指标</th><th scope="col">基准</th><th scope="col">当前</th><th scope="col">差值</th></tr></thead><tbody id="comparison"></tbody></table>
+          </div>
+          <button id="clear-baseline" type="button" class="text-button">清除基准</button>
+        </div>
+      </section>
+      <section class="card" aria-labelledby="trace-title">
+        <div class="card-heading trace-heading"><h2 id="trace-title">流水线时空图</h2><p id="trace-range" class="mono muted" role="status">暂无周期</p></div>
+        <div id="trace-scroll" class="scroll-region trace-scroll" tabindex="0" role="region" aria-label="可滚动的指令周期矩阵">
+          <p id="trace-empty" class="scroll-empty muted">暂无周期记录。</p>
+          <table id="trace-table" hidden><caption class="sr-only">指令 × 周期</caption><thead id="trace-head"></thead><tbody id="trace-body"></tbody></table>
+        </div>
+        <div class="card-footer pager">
+          <button id="trace-prev" type="button" disabled>上一页</button><button id="trace-next" type="button" disabled>下一页</button><button id="trace-latest" type="button" disabled>最新一页</button>
+        </div>
+      </section>
+      <section class="card padded" aria-labelledby="log-title">
+        <div class="section-heading"><h2 id="log-title">冒险日志</h2><p id="log-range" class="mono muted"></p></div>
+        <p id="log-empty" class="muted" lang="zh-CN">这一页没有冒险事件。</p>
+        <ol id="hazard-log" class="hazard-log" lang="zh-CN"></ol>
+      </section>
+    </section>
+
+    <section id="panel-registers" class="stack" role="tabpanel" aria-labelledby="tab-registers" tabindex="0" hidden>
+      <section class="card padded" aria-labelledby="registers-title">
+        <div class="section-heading"><h2 id="registers-title">寄存器</h2>
+          <div class="segments" role="group" aria-label="寄存器数值格式">
+            <button id="hex" type="button" aria-pressed="true">十六进制</button><button id="dec" type="button" aria-pressed="false">十进制</button>
+          </div>
+        </div>
+        <p id="last-write" class="last-write mono muted">最近写入：—</p>
+        <ul id="register-grid" class="register-grid" aria-label="整数寄存器"></ul>
+      </section>
+      <section class="card padded" aria-labelledby="memory-title">
+        <div class="section-heading"><h2 id="memory-title">内存</h2></div>
+        <form id="memory-form" class="memory-form">
+          <div><label for="address">地址</label><input id="address" value="0x10000000" required spellcheck="false" autocomplete="off"></div>
+          <div><label for="length">字节数</label><input id="length" type="number" value="64" min="1" max="1024" step="1" required></div>
+          <button id="inspect" type="submit">查看</button>
+        </form>
+        <p id="memory-error" class="action-error" role="alert" hidden></p>
+        <p id="memory-range" class="mono muted" role="status"></p>
+        <div class="scroll-region memory-scroll" tabindex="0" role="region" aria-label="可滚动的内存转储表">
+          <p id="memory-empty" class="scroll-empty muted">尚未查看内存。</p>
+          <table id="memory-table" hidden><caption class="sr-only">内存字节值</caption><thead id="memory-head"></thead><tbody id="memory-body"></tbody></table>
+        </div>
+      </section>
+    </section>
+  </main>
+</body>
+</html>
