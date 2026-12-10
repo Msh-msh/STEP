@@ -16,7 +16,7 @@ using Instruction = std::uint32_t;
 struct InstructionBase {
     unsigned opcode = 0, rs1 = 0, rs2 = 0, rd = 0, funct3 = 0, funct7 = 0;
     Immediate imm = 0;
-    Instruction inst = 0;
+    Instruction inst = 0; // Normalized 32-bit execution encoding for valid instructions.
     enum Type { Invalid, R, I, S, B, U, J, Fence, System } t = Invalid;
 
     static constexpr unsigned int bin_mask(int digits) {
@@ -120,8 +120,10 @@ struct InstructionJ : InstructionBase {
     }
 };
 
-// Adapted from Fetch::parse_opcode, with RV32I encoding validation.
-InstructionBase decodeWord(Instruction word);
+// RV32I by default; opt in to the RV32M register operations.
+InstructionBase decodeWord(Instruction word, bool allowM = false);
+// Expand RV32C integer instructions to RV32I. Unsupported encodings return Invalid.
+InstructionBase decodeCompressed(std::uint16_t word);
 
 }  // namespace step::pipeline
 

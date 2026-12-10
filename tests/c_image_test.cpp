@@ -11,18 +11,36 @@ using Bytes = std::vector<std::uint8_t>;
 constexpr std::size_t kTextHeader = 52;
 constexpr std::size_t kDataHeader = kTextHeader + 32;
 constexpr std::size_t kOtherHeader = kDataHeader + 32;
-constexpr std::size_t kTextOffset = 160;
-constexpr std::size_t kDataOffset = kTextOffset + 12;
+constexpr std::uint32_t kTextBase = 0x10000;
+constexpr std::uint32_t kDataBase = 0x12000;
+constexpr std::size_t kCodeOffset = 0xa0;
+constexpr std::size_t kRodataOffset = 0xb0;
+constexpr std::size_t kTextFileSize = kRodataOffset + 3;
+constexpr std::size_t kDataOffset = 0xb4;
 
 constexpr std::string_view kDump =
-    "demo.elf:     file format elf32-littleriscv\r\n"
-    "\nDisassembly of section .text:\n"
-    "00000004 <_step_start>:\n"
-    "   4:\tli\ta0,0\t # 10000000 <value>\n"
-    "0000000C <_exit>:\n"  // A label at the end of the image is not an instruction.
-    "0000000c <_step_exit>:\n"
-    "00000000 <helper>:\n"
-    "   0:\t j   4 <_step_start> \n";
+    "\r\nC:\\build dir\\out\\demo.elf:     file format elf32-littleriscv\r\n"
+    "\r\n\r\nDisassembly of section .text:\r\n\r\n"
+    "000100a0 <register_fini>:\r\n"
+    "   100a0:\t0001                \tnop\r\n"
+    "\r\n000100A2 <_start>:\r\n"
+    "   100a2:\t00600513           \tli\tx10,6 # 12000 <value>\r\n"
+    "   100a6:\t8082                \tret\r\n"
+    "   100ac:\t00000013           \tnop\r\n"
+    "000100B0 <_exit>:\r\n"
+    "000100b0 <_step_exit>:";
+
+constexpr std::string_view kDisplay =
+    "\ndemo.elf:     file format elf32-littleriscv\n"
+    "\n\nDisassembly of section .text:\n\n"
+    "000100a0 <register_fini>:\n"
+    "   100a0:\t0001                \tnop\n"
+    "\n000100A2 <_start>:\n"
+    "   100a2:\t00600513           \tli\tx10,6 # 12000 <value>\n"
+    "   100a6:\t8082                \tret\n"
+    "   100ac:\t00000013           \tnop\n"
+    "000100B0 <_exit>:\n"
+    "000100b0 <_step_exit>:";
 
 void check(bool value, std::string_view description) {
     if (!value) {
@@ -61,18 +79,23 @@ Bytes image() {
     put(elf, 16, 2, 2);  // ET_EXEC
     put(elf, 18, 243, 2);  // EM_RISCV
     put(elf, 20, 1);  // version
-    put(elf, 24, 4);  // entry
+    put(elf, 24, kTextBase + kCodeOffset + 2);  // 32-bit instruction on a halfword boundary
     put(elf, 28, kTextHeader);
+    put(elf, 36, 1);  // EF_RISCV_RVC, soft-float ABI
     put(elf, 40, kTextHeader, 2);  // e_ehsize
     put(elf, 42, 32, 2);  // e_phentsize
     put(elf, 44, 3, 2);  // e_phnum
-    loadHeader(elf, kTextHeader, kTextOffset, 0, 12, 12, 5);
-    loadHeader(elf, kDataHeader, kDataOffset, step::kDataBase, 3, 8, 6);
+    // GNU ld can include ELF headers and rodata in the same PT_LOAD as .text.
+    loadHeader(elf, kTextHeader, 0, kTextBase, kTextFileSize, kDataOffset + 4, 5);
+    loadHeader(elf, kDataHeader, kDataOffset, kDataBase, 3, 8, 6);
     // Non-loadable program headers are deliberately ignored.
     loadHeader(elf, kOtherHeader, 0xffffffff, 1337, 7, 3, 0xffffffff);
     put(elf, kOtherHeader, 0x70000003);
-    put(elf, kTextOffset, 0x0040006f);  // j 4
-    put(elf, kTextOffset + 4, 0x00000513);  // li a0,0
+    put(elf, kCodeOffset, 0x0001, 2);  // nop (compressed)
+    put(elf, kCodeOffset + 2, 0x00600513);  // li x10,6
+    put(elf, kCodeOffset + 6, 0x8082, 2);  // ret (compressed)
+    put(elf, kCodeOffset + 12, 0x00000013);  // nop (uncompressed)
+    put(elf, kRodataOffset, 0xff0080, 3);
     elf[kDataOffset] = 0xab;
     elf[kDataOffset + 1] = 0x80;
     elf[kDataOffset + 2] = 0xcd;
@@ -97,23 +120,47 @@ void rejectsField(std::size_t at, std::uint32_t value, std::string_view diagnost
 }
 
 void loadsAndMapsImage() {
-    const auto program = step::loadCImage(image(), kDump);
-    check(program.entry == 4, "entry PC");
-    check(program.text == Bytes{0x6f, 0, 0x40, 0, 0x13, 5, 0, 0, 0, 0, 0, 0}, "text bytes");
+    const auto elf = image();
+    const auto program = step::loadCImage(elf, kDump);
+    check(program.compiled && program.compressed, "compiled image with RVC");
+    check(program.textBase == kTextBase && program.dataBase == kDataBase, "relocated load bases");
+    check(program.entry == 0x100a2, "entry PC");
+    auto expectedText = Bytes(elf.begin(), elf.begin() + kTextFileSize);
+    expectedText.resize(kDataOffset + 4);
+    check(program.text == expectedText, "RX file bytes including headers and rodata, then zeros");
     check(program.data == Bytes{0xab, 0x80, 0xcd, 0, 0, 0, 0, 0}, "initialized data and zero BSS");
-    check(program.sourceMap.size() == 3, "one source location per word");
-    check(program.sourceMap.at(0).line == 1 && program.sourceMap.at(0).text == "j 4 <_step_start>",
-          "first instruction, alias and branch annotation");
-    check(program.sourceMap.at(4).line == 2 && program.sourceMap.at(4).text == "li a0,0",
-          "second instruction, normalized and without address comment");
-    check(program.sourceMap.at(8).line == 3 && program.sourceMap.at(8).text == ".word 0x00000000",
-          "zero padding has a source location");
-    check(program.symbols.size() == 4 && program.symbols.at("_step_start") == 4 &&
-              program.symbols.at("helper") == 0 && program.symbols.at("_exit") == 12 &&
-              program.symbols.at("_step_exit") == 12,
-          "labels including exit aliases and uppercase hexadecimal address");
-    const auto padding = step::loadCImage(image(), "0: j 4\n4: li a0,0\n8: unimp\na: unimp");
-    check(padding.sourceMap.at(8).text == ".word 0x00000000", "split GNU padding rows");
+    check(program.disassembly == kDisplay, "original GNU headings and columns without CRLF or host path");
+    check(program.sourceMap.size() == 4, "only displayed instruction rows have source locations");
+    check(program.sourceMap.at(0x100a0).line == 8 && program.sourceMap.at(0x100a0).text == "nop",
+          "compressed instruction points to the row below its function heading");
+    check(program.sourceMap.at(0x100a2).line == 11 && program.sourceMap.at(0x100a2).text == "li x10,6",
+          "instruction below intervening heading, normalized without address comment");
+    check(program.sourceMap.at(0x100a6).line == 12 && program.sourceMap.at(0x100a6).text == "ret" &&
+              program.sourceMap.at(0x100ac).line == 13,
+          "mixed instruction lengths and a gap do not change displayed row indexes");
+    check(program.symbols.size() == 4 && program.symbols.at("_start") == 0x100a2 &&
+              program.symbols.at("register_fini") == 0x100a0 && program.symbols.at("_exit") == 0x100b0 &&
+              program.symbols.at("_step_exit") == 0x100b0,
+          "labels including aliases and uppercase hexadecimal address");
+
+    auto compressedEntry = elf;
+    put(compressedEntry, 24, 0x100a0);
+    check(step::loadCImage(compressedEntry, kDump).entry == 0x100a0, "compressed entry");
+}
+
+void loadsUncompressedWithGnuPadding() {
+    auto elf = image();
+    put(elf, 36, 0);
+    put(elf, 24, 0x100ac);
+    const auto program = step::loadCImage(elf,
+        "/private/build/demo.elf:     file format elf32-littleriscv\n"
+        "   100a8:\t0000                \tunimp\n"
+        "   100aa:\t0000                \t.short 0x0000\n"
+        "   100ac:\t00000013           \tnop");
+    check(program.compiled && !program.compressed, "RV32I ELF without RVC flag");
+    check(program.disassembly.find("/private/") == std::string::npos, "POSIX path removed");
+    check(program.sourceMap.size() == 1 && program.sourceMap.at(0x100ac).line == 4,
+          "old GNU split zero padding is displayed but is not a breakpoint in RV32I");
 }
 
 void loadsOptionalData() {
@@ -123,7 +170,7 @@ void loadsOptionalData() {
     loadHeader(elf, kDataHeader, 0x94, 0, 0, 0, 6);
     put(elf, kDataHeader + 28, 0x1000);
     check(step::loadCImage(elf, kDump).data.empty(), "empty GNU ld placeholder segment");
-    loadHeader(elf, kDataHeader, kDataOffset, step::kDataBase, 0, step::kMaxSegmentSize, 6);
+    loadHeader(elf, kDataHeader, kDataOffset, kDataBase, 0, step::kMaxSegmentSize, 6);
     check(step::loadCImage(elf, kDump).data == Bytes(step::kMaxSegmentSize, 0), "BSS-only at limit");
 }
 
@@ -136,48 +183,65 @@ void rejectsBadElf() {
     rejectsField(18, 62, "RISC-V", 2);
     rejectsField(28, 0xfffffffc, "程序头表");
     rejectsField(44, 0xffff, "程序头表", 2);
-    rejectsField(36, 1, "RVC");
-    rejectsField(24, 2, "入口地址");
-    rejectsField(24, 12, "入口地址");
+    rejectsField(36, 3, "浮点 ABI");
+    rejectsField(36, 8, "RISC-V 标志");
+    rejectsField(24, 0x100a1, "入口地址");
+    rejectsField(24, 0x100b4, "入口地址");  // RX BSS, not file-backed.
+    rejectsField(24, 0x0fffe, "入口地址");
+    rejectsField(24, 0x12000, "入口地址");  // RW segment, not executable.
+    rejectsField(36, 0, "入口地址");  // Halfword-aligned entry without RVC.
+    rejectsField(kCodeOffset + 2, 0x1f, "入口地址");  // Length encoding wider than 32 bits.
     rejectsField(kTextHeader, 0, "缺少代码");
     rejectsField(kTextHeader + 16, 0, "非空");
-    rejectsField(kTextHeader + 16, 11, "对齐");
+    rejectsField(kTextHeader + 16, kCodeOffset + 4, "入口地址");  // Truncated 32-bit entry.
     rejectsField(kTextHeader + 24, 7, "权限");
     rejectsField(kTextHeader + 28, 3, "2 的幂");
-    rejectsField(kTextHeader + 4, kTextOffset + 1, "偏移的对齐");
-    rejectsField(kDataHeader + 8, step::kDataBase + 4, "地址或权限");
+    rejectsField(kTextHeader + 4, 1, "偏移的对齐");
+    rejectsField(kDataHeader + 8, kTextBase + 4, "在内存中重叠");
+    rejectsField(kDataHeader + 8, 0xfffffffc, "32 位地址空间");
     rejectsField(kDataHeader + 4, 0xfffffffc, "超出文件");
     rejectsField(kDataHeader + 20, 2, "加载段超出");
     rejectsField(kDataHeader + 20, step::kMaxSegmentSize + 1, "1 MiB");
-    rejectsField(kDataHeader + 4, kTextOffset, "重叠");
+    rejectsField(kDataHeader + 4, 0, "在文件中重叠");
+    rejectsField(kOtherHeader, 2, "静态链接");  // PT_DYNAMIC
+    rejectsField(kOtherHeader, 3, "静态链接");  // PT_INTERP
     elf = image();
-    loadHeader(elf, kOtherHeader, kTextOffset, 0, 12, 12, 5);
+    loadHeader(elf, kOtherHeader, 0, kTextBase, kTextFileSize, kTextFileSize, 5);
     rejects(elf, "一个非空");
-    loadHeader(elf, kOtherHeader, kDataOffset, step::kDataBase, 3, 8, 6);
+    loadHeader(elf, kOtherHeader, kDataOffset, kDataBase, 3, 8, 6);
     rejects(elf, "数据加载段重复");
-    put(elf, kOtherHeader, 0);
-    put(elf, kTextHeader + 16, 4);
-    rejects(elf, "入口地址");  // In text memory, but not in file-backed code.
 }
 
 void rejectsBadDisassembly() {
-    rejects(image(), "缺少地址 0x4", "0: j 4\n");
-    rejects(image(), "重复", "0: j 4\n0: j 4\n4: li a0,0\n");
-    rejects(image(), "超出代码段", "c: nop\n");
-    rejects(image(), "超出 32 位", "100000000: nop\n");
-    rejects(image(), "4 字节对齐", "2: nop\n");
-    rejects(image(), "原始机器码列", "0: 0040006f j 4\n");
+    rejects(image(), "缺少入口地址 0x100a2", "100a0: 0001 nop\n");
+    rejects(image(), "重复", "100a2: 00600513 li x10,6\n100a2: 00600513 li x10,6\n");
+    rejects(image(), "超出文件支持的代码段", "12000: 0001 nop\n");
+    rejects(image(), "超出文件支持的代码段", "100b4: 0001 nop\n");
+    rejects(image(), "超出文件支持的代码段", "100b2: 00ff unimp\n");
+    rejects(image(), "超出 32 位", "100000000: 0001 nop\n");
+    rejects(image(), "2 字节对齐", "100a1: 0001 nop\n");
+    rejects(image(), "原始机器码", "100a2: li x10,6\n");
+    rejects(image(), "原始机器码", "100a2: 0060051 li x10,6\n");
+    rejects(image(), "缺少指令文本", "100a2: 00600513\n");
+    rejects(image(), "机器码与 ELF 不一致", "100a2: 00600593 li x11,6\n");
+    rejects(image(), "宽度", "100a2: 0513 li x10,6\n");
+    rejects(image(), "宽度", "100a0: 05130001 nop\n");
+    rejects(image(), "指令范围重叠", "100a4: 0060 addi x8,x2,12\n100a2: 00600513 li x10,6\n");
+
     auto elf = image();
-    put(elf, kTextOffset, 1);  // A compressed word with no EF_RISCV_RVC bit.
-    rejects(elf, "不是 32 位指令");
-    put(elf, kTextOffset, 0x1f);  // Length encoding is wider than 32 bits.
-    rejects(elf, "不是 32 位指令");
+    put(elf, 36, 0);
+    put(elf, 24, 0x100ac);
+    rejects(elf, "宽度", "100a0: 0001 nop\n100ac: 00000013 nop\n");
+    rejects(elf, "4 字节对齐", "100a2: 00600513 li x10,6\n100ac: 00000013 nop\n");
+    put(elf, kCodeOffset + 8, 1);
+    rejects(elf, "宽度", "100aa: 0000 unimp\n100ac: 00000013 nop\n");
 }
 
 }  // namespace
 
 int main() {
     loadsAndMapsImage();
+    loadsUncompressedWithGnuPadding();
     loadsOptionalData();
     rejectsBadElf();
     rejectsBadDisassembly();

@@ -16,6 +16,29 @@ Immediate arithmeticRight(Immediate value, unsigned shift) {
     return (value >> shift) | ((value & 0x80000000u) ? ~(0xffffffffu >> shift) : 0u);
 }
 
+std::int64_t signedWord(Immediate value) {
+    return static_cast<std::int64_t>(value ^ 0x80000000u) - 0x80000000LL;
+}
+
+Immediate highWord(std::uint64_t value) {
+    return static_cast<Immediate>(value >> 32);
+}
+
+Immediate multiplyDivide(unsigned funct3, Immediate lhs, Immediate rhs) {
+    switch (funct3) {
+        case 0: return static_cast<Immediate>(std::uint64_t{lhs} * rhs); // MUL
+        case 1: return highWord(static_cast<std::uint64_t>(signedWord(lhs) * signedWord(rhs))); // MULH
+        case 2: return highWord(static_cast<std::uint64_t>(signedWord(lhs) * std::int64_t{rhs})); // MULHSU
+        case 3: return highWord(std::uint64_t{lhs} * rhs); // MULHU
+        // Widening makes INT32_MIN / -1 representable; narrowing restores the RV32 bit pattern.
+        case 4: return rhs == 0 ? 0xffffffffu : static_cast<Immediate>(signedWord(lhs) / signedWord(rhs)); // DIV
+        case 5: return rhs == 0 ? 0xffffffffu : lhs / rhs; // DIVU
+        case 6: return rhs == 0 ? lhs : static_cast<Immediate>(signedWord(lhs) % signedWord(rhs)); // REM
+        case 7: return rhs == 0 ? lhs : lhs % rhs; // REMU
+        default: throw ALU::InvalidOperation();
+    }
+}
+
 }  // namespace
 
 Immediate ALU::get_i(unsigned opcode, unsigned funct3, Immediate op1, Immediate imm) {
@@ -85,6 +108,7 @@ bool ALU::get_b(unsigned opcode, unsigned funct3, Immediate op1, Immediate op2) 
 
 Immediate ALU::get_r(unsigned opcode, unsigned funct3, Immediate op1, Immediate op2, unsigned funct7) {
     if (opcode == OP) {
+        if (funct7 == 1) return multiplyDivide(funct3, op1, op2);
         switch (funct3) {
             case 0b000:
                 if (funct7 == 0b0000000) return op1 + op2; // ADD

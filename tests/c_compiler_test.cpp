@@ -12,7 +12,7 @@ void check(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-void checkProgram(const std::filesystem::path& runtime) {
+void checkProgram() {
     auto program = step::compileC(R"(
 #include <errno.h>
 #include <stdio.h>
@@ -33,9 +33,11 @@ int main(void) {
     free(number);
     return -3;
 }
-)", runtime);
+)");
     const auto mainPc = program.symbols.at("main");
     const auto line = program.sourceMap.at(mainPc).line;
+    const auto offset = mainPc - program.textBase;
+    check((program.text.at(offset) & 3) != 3, "the Ripes flags produce a compressed instruction at main");
     step::Simulator simulation;
     simulation.loadProgram(std::move(program));
     simulation.setBreakpoints({line});
@@ -50,23 +52,25 @@ int main(void) {
     const auto pausedCycle = state["metrics"]["cycles"].get<unsigned>();
     check(pausedCycle < 10'005, "bounded execution stops early at the breakpoint");
     simulation.stepCycle();
-    check(simulation.getSnapshotJson()["metrics"]["cycles"] == pausedCycle + 1,
-          "single cycle execution advances through the paused breakpoint");
+    state = simulation.getSnapshotJson();
+    check(state["metrics"]["cycles"] == pausedCycle + 1 && state["pc"] == mainPc + 2 &&
+          state["latches"]["IF/ID"]["width"] == 2,
+          "single cycle advances through a compressed instruction at the breakpoint");
     simulation.setBreakpoints({}); // Ignore later speculative fetches of the same PC.
     simulation.runUntilHalt();
     state = simulation.getSnapshotJson();
     if (state["exitCode"] != -3 || state["output"] != "结果：42\n")
         std::cerr << state["detail"] << " / " << state["output"] << " / " << state["exitCode"] << '\n';
     check(state["reason"] == "halted" && state["exitCode"] == -3 && state["output"] == "结果：42\n",
-          "compiled RV32I C executes libc and returns a signed exit status");
+          "compiled RV32IMC C executes Newlib and returns a signed exit status");
     simulation.reset();
     state = simulation.getSnapshotJson();
     check(state["exitCode"].is_null() && state["output"] == "", "reset clears C output and exit status");
 }
 
-void checkDiagnostic(const std::filesystem::path& runtime) {
+void checkDiagnostic() {
     try {
-        (void)step::compileC("int main(void) {\n    return missing_value;\n}\n", runtime);
+        (void)step::compileC("int main(void) {\n    return missing_value;\n}\n");
     } catch (const step::CCompileError& error) {
         if (error.line != 2) std::cerr << error.diagnostics << '\n';
         check(!error.unavailable && error.line == 2 && error.diagnostics.find("missing_value") != std::string::npos,
@@ -78,11 +82,10 @@ void checkDiagnostic(const std::filesystem::path& runtime) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
-    if (argc != 2) return 2;
+int main() {
     try {
-        checkProgram(argv[1]);
-        checkDiagnostic(argv[1]);
+        checkProgram();
+        checkDiagnostic();
         std::cout << "C compiler, disassembly breakpoints, stdout and diagnostics passed\n";
     } catch (const step::CCompileError& error) {
         std::cerr << error.what() << '\n' << error.diagnostics << '\n';

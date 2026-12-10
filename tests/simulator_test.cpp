@@ -140,6 +140,38 @@ void x0AndFaults() {
           "infinite loop is stopped at the cycle limit");
 }
 
+void mixedWidthFetchAndSyscallResume() {
+    Simulator sim;
+    step::Program mixed;
+    mixed.entry = mixed.textBase = 0x10ffe;
+    mixed.compiled = mixed.compressed = true;
+    // addi x5, x0, 7 spans a page edge, followed by c.nop and ebreak.
+    mixed.text = {0x93, 0x02, 0x70, 0x00, 0x01, 0x00, 0x73, 0x00, 0x10, 0x00};
+    sim.loadProgram(std::move(mixed));
+    sim.stepCycle();
+    auto state = sim.getSnapshotJson();
+    check(state["pc"] == 0x11002 && state["stages"][0]["word"] == 0x00700293 && state["stages"][0]["width"] == 4,
+          "mixed-width fetch combines parcels from both pages at the real ELF address");
+    sim.runUntilHalt();
+    check(sim.getSnapshotJson()["registers"][5] == 7, "the page-straddling instruction executes");
+
+    auto syscalls = step::assemble("addi a7, x0, 1024\necall\naddi x5, a0, 0\naddi a7, x0, 93\necall\n");
+    syscalls.compiled = true;
+    sim.loadProgram(std::move(syscalls));
+    // Let ECALL reach EX and discard the speculative fetch before arming the breakpoint.
+    sim.runUntilHalt(4);
+    sim.setBreakpoints({3});
+    sim.runUntilHalt();
+    state = sim.getSnapshotJson();
+    check(state["reason"] == "breakpoint" && state["pc"] == 8 &&
+          state["registers"][10] == 0xffffffdau && state["registers"][5] == 0,
+          "the next fetch after a non-exit syscall honors the return-PC breakpoint");
+    sim.runUntilHalt();
+    state = sim.getSnapshotJson();
+    check(state["exitCode"] == -38 && state["registers"][5] == 0xffffffdau,
+          "unsupported syscalls return guest ENOSYS and the next instruction sees it");
+}
+
 }  // namespace
 
 int main() {
@@ -147,5 +179,6 @@ int main() {
     redirectOverridesStall();
     predictorAndBreakpoints();
     x0AndFaults();
+    mixedWidthFetchAndSyscallResume();
     std::cout << "Pipeline timing and architectural state checks passed\n";
 }

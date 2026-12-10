@@ -3,7 +3,6 @@
 #include "program.hpp"
 
 #include <cstddef>
-#include <filesystem>
 
 namespace step {
 
@@ -19,6 +18,6 @@ public:
     const std::optional<std::uint32_t> line;
 };
 
-Program compileC(std::string_view source, const std::filesystem::path& runtime);
+Program compileC(std::string_view source);
 
 }  // namespace step

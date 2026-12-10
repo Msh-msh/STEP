@@ -44,7 +44,7 @@ public:
 private:
     enum class Stop { None, Ecall, Ebreak, Illegal, FetchAddress, JumpAlignment, LoadAlignment, StoreAlignment };
     enum class Reason { Empty, Ready, Stepped, Breakpoint, Halted, CycleLimit, Fault };
-    enum class Stage { IF, ID, EX, MEM, WB, Stall, Flush };
+    enum class Stage : std::uint8_t { IF, ID, EX, MEM, WB, Stall, Flush };
     enum class EventKind { Forward, Stall, Flush };
     enum class Forward { None, Ex, Mem };
 
@@ -52,13 +52,19 @@ private:
         pipeline::InstructionBase inst;
         std::uint32_t id = 0, pc = 0, predictedPC = 0, actualPC = 0;
         std::uint32_t opA = 0, opB = 0, aluOut = 0, value = 0;
+        std::uint32_t word = 0;
+        std::uint8_t width = 0;
         bool predictedTaken = false, taken = false;
         Stop stop = Stop::None;
         explicit operator bool() const { return id != 0; }
     };
 
     struct Latches { Packet ifId, idEx, exMem, memWb; };
-    struct Slot { std::uint32_t id = 0, pc = 0, word = 0; Stage stage = Stage::IF; };
+    struct Slot {
+        std::uint32_t id = 0, pc = 0, word = 0;
+        Stage stage = Stage::IF;
+        std::uint8_t width = 0;
+    };
     struct Frame { std::array<Slot, 5> slots; };
     struct Event { std::uint32_t cycle; EventKind kind; std::string message; };
     struct Signals {
@@ -74,6 +80,7 @@ private:
     std::string detail_;
     std::string output_;
     bool outputTruncated_ = false;
+    std::uint32_t heapBase_ = 0, heapBreak_ = 0;
     std::optional<std::int32_t> exitCode_;
     Config config_;
     std::uint32_t pc_ = 0, nextId_ = 1;
@@ -89,7 +96,8 @@ private:
     std::vector<Event> events_;
 
     bool terminal() const;
-    bool inText(std::uint32_t pc) const;
+    unsigned instructionAlignment() const { return program_.compressed ? 2 : 4; }
+    bool inText(std::uint32_t pc, unsigned width) const;
     bool hasFetch() const;
     bool predictsTaken(std::uint32_t pc) const;
     void reportBranch(const Packet& packet);
@@ -98,6 +106,7 @@ private:
     Packet execute(const Packet& incoming);
     Packet memoryAccess(const Packet& incoming);
     void writeBack(const Packet& incoming);
+    void commitEcall(const Packet& packet);
     const Packet* detectHazard(unsigned reg) const;
     Forward forwardOperand(unsigned reg, std::uint32_t& value, const Packet& consumer, char input);
     void diagnose(EventKind kind, std::string message);

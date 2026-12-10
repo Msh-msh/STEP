@@ -8,7 +8,7 @@ const editorTabs = Array.from($('editor-tabs').querySelectorAll('[role="tab"]'))
 const editorModes = {
   c: { label: 'C 源代码', hint: '编译并装载后，可在反汇编视图中设置断点。', load: '编译并装载' },
   asm: { label: '手写汇编', hint: '点击行号设置或取消断点。', load: '汇编并装载' },
-  disassembly: { label: '反汇编', hint: '已装载程序的只读反汇编。点击行号可设置或取消断点。' },
+  disassembly: { label: '反汇编', hint: '函数标签 · 地址 · 机器码 · 指令。点击指令行的行号可设置断点。' },
 };
 const latchBlocks = Array.from(document.querySelectorAll('[data-latch]'));
 const stageColumns = Array.from(document.querySelectorAll('.stage-summary > li'), column => ({
@@ -25,6 +25,7 @@ const metricFields = [
 const latchFields = [
   ['id', '指令 ID', 'number'], ['line', '源行号', 'number'],
   ['pc', 'PC'], ['word', '机器码'], ['mnemonic', '助记符', 'text'],
+  ['width', '指令字节数', 'number'],
   ['predictedPC', '预测 PC'], ['actualPC', '实际 PC'],
   ['rs1', 'rs1', 'number'], ['rs2', 'rs2', 'number'], ['rd', 'rd', 'number'], ['imm', '立即数'],
   ['opA', '操作数 A'], ['opB', '操作数 B'], ['aluOut', 'ALU 输出'], ['storeValue', '存储值'], ['value', '写回值'],
@@ -43,6 +44,7 @@ const editorViews = Object.fromEntries(Object.keys(editorModes).map(mode => [mod
 let editorMode = 'c';
 let loadedProgram = null;
 let sourceByPc = new Map();
+let disassemblyLines = new Set();
 let asmBreakpoints = new Set();
 let programmedBreakpoints = new Set();
 let busy = false;
@@ -357,13 +359,24 @@ function moveMarker(id, line, height, scrollTop) {
   if (!marker.hidden) marker.style.transform = `translateY(${(line - 1) * height - scrollTop}px)`;
 }
 
+function isBreakpointLine(line) {
+  return editorMode === 'asm' || (editorMode === 'disassembly' && disassemblyLines.has(line));
+}
+
+function findBreakpointLine(line, direction, bound) {
+  for (; direction > 0 ? line <= bound : line >= bound; line += direction) {
+    if (isBreakpointLine(line)) return line;
+  }
+  return null;
+}
+
 function drawGutter(first, last, visibleFirst) {
   const focused = gutter.contains(document.activeElement) ? Number(document.activeElement.dataset.line) : null;
   gutterFirst = first;
   gutterLast = last;
   const lines = document.createDocumentFragment();
   for (let line = first; line <= last; line += 1) {
-    const interactive = editorMode !== 'c';
+    const interactive = isBreakpointLine(line);
     const item = node(interactive ? 'button' : 'span', String(line), interactive ? undefined : 'line-number');
     item.dataset.line = String(line);
     if (interactive) {
@@ -373,8 +386,10 @@ function drawGutter(first, last, visibleFirst) {
     lines.append(item);
   }
   gutter.replaceChildren(lines);
-  if (focused !== null && editorMode !== 'c') {
-    gutterButton(focused >= first && focused <= last ? focused : visibleFirst)?.focus({ preventScroll: true });
+  if (focused !== null) {
+    const line = focused >= first && focused <= last && isBreakpointLine(focused) ? focused :
+      findBreakpointLine(visibleFirst, 1, last);
+    if (line !== null) gutterButton(line)?.focus({ preventScroll: true });
   }
 }
 
@@ -386,10 +401,11 @@ function paintGutter(first, last) {
   const nextLine = nextEditorLine();
   const errorLine = editorViews[editorMode].error?.line;
   const breakpoints = editorMode === 'asm' ? asmBreakpoints : programmedBreakpoints;
-  const tabStop = gutterCursor >= first && gutterCursor <= last ? gutterCursor : first;
+  const tabStop = gutterCursor >= first && gutterCursor <= last && isBreakpointLine(gutterCursor) ? gutterCursor :
+    findBreakpointLine(first, 1, last);
   for (const item of gutter.children) {
     const line = Number(item.dataset.line);
-    if (editorMode !== 'c') {
+    if (item.tagName === 'BUTTON') {
       item.tabIndex = line === tabStop ? 0 : -1;
       item.setAttribute('aria-pressed', String(breakpoints.has(line)));
     }
@@ -572,6 +588,10 @@ function renderLatch(cycle = state?.metrics.cycles ?? 0) {
   for (const [key, label, format] of latchFields) {
     const value = latch[key];
     if (value === undefined || value === null) continue;
+    if (key === 'word' && latch.width === 2) {
+      fields.push(definition(label, `0x${value.toString(16).toUpperCase().padStart(4, '0')}`, 'mono'));
+      continue;
+    }
     const display = format === 'bool' ? (value ? '1 · 是' : '0 · 否') : format ? String(value) : hex32(value);
     fields.push(definition(label, display, 'mono'));
   }
@@ -879,9 +899,11 @@ gutter.addEventListener('keydown', event => {
   if (busy || autoRun) return;
   const line = Number(event.target.dataset.line);
   if (!line) return;
-  const next = { ArrowUp: Math.max(1, line - 1), ArrowDown: Math.min(gutterLength, line + 1) }[event.key];
-  if (!next) return;
+  const direction = { ArrowUp: -1, ArrowDown: 1 }[event.key];
+  if (!direction) return;
   event.preventDefault();
+  const next = findBreakpointLine(line + direction, direction, direction === 1 ? gutterLength : 1);
+  if (next === null) return;
   gutterCursor = next;
   revealLine(next);
   updateLineMarkers();
@@ -912,9 +934,8 @@ function rememberProgram(result, language, text, fallbackBreakpoints = []) {
   if (language === 'asm') {
     asmBreakpoints = new Set(programmedBreakpoints);
   } else {
-    const instructions = [];
-    for (const { pc, line, text } of map) instructions[line - 1] = `${hex32(pc)}  ${text}`;
-    Object.assign(editorViews.disassembly, { text: instructions.join('\n'), x: 0, y: 0, start: 0, end: 0 });
+    disassemblyLines = new Set(map.map(item => item.line));
+    Object.assign(editorViews.disassembly, { text: result.disassembly, x: 0, y: 0, start: 0, end: 0 });
   }
 }
 

@@ -20,12 +20,16 @@ struct SourceLocation {
 };
 
 struct Program {
-    std::vector<std::uint8_t> text;  // little-endian, based at zero
-    std::vector<std::uint8_t> data;  // little-endian, based at kDataBase
+    std::vector<std::uint8_t> text;  // little-endian executable segment
+    std::vector<std::uint8_t> data;  // initialized data followed by zero-filled BSS
     std::map<std::uint32_t, SourceLocation> sourceMap;
     std::map<std::string, std::uint32_t> symbols;
     std::uint32_t entry = 0;
-    std::optional<std::uint32_t> cExitPc;  // Present only for a linked C executable.
+    std::uint32_t textBase = 0;
+    std::uint32_t dataBase = kDataBase;
+    bool compiled = false;
+    bool compressed = false;
+    std::string disassembly;
 };
 
 class AssemblyError : public std::runtime_error {

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <iterator>
 #include <utility>
 
 namespace step {
@@ -10,9 +11,13 @@ namespace {
 constexpr std::size_t kElfHeaderSize = 52;
 constexpr std::size_t kProgramHeaderSize = 32;
 constexpr std::uint32_t kLoad = 1;
+constexpr std::uint32_t kDynamic = 2;
+constexpr std::uint32_t kInterp = 3;
 constexpr std::uint32_t kExecute = 1;
 constexpr std::uint32_t kWrite = 2;
 constexpr std::uint32_t kRead = 4;
+constexpr std::uint32_t kRvc = 1;
+constexpr std::uint64_t kAddressSpaceSize = std::uint64_t{1} << 32;
 
 [[noreturn]] void badElf(const char* detail) {
     throw std::runtime_error(std::string("无法加载 C 程序 ELF：") + detail);
@@ -20,7 +25,7 @@ constexpr std::uint32_t kRead = 4;
 
 [[noreturn]] void badDisassembly(std::string detail) {
     throw std::runtime_error("无法加载 C 程序反汇编：" + detail +
-                             "；请对同一 ELF 运行 objdump -d -z --no-show-raw-insn");
+                             "；请对同一 ELF 运行 objdump -d -z -M numeric");
 }
 
 bool within(std::size_t size, std::size_t offset, std::size_t count) {
@@ -38,14 +43,22 @@ std::uint32_t le32(const std::vector<std::uint8_t>& bytes, std::size_t offset) {
 
 struct Segment {
     std::uint32_t offset = 0;
+    std::uint32_t address = 0;
     std::uint32_t fileSize = 0;
     std::uint32_t memorySize = 0;
 };
 
-bool overlap(const Segment& a, const Segment& b) {
-    if (!a.fileSize || !b.fileSize) return false;
-    return a.offset <= b.offset ? b.offset - a.offset < a.fileSize
-                                : a.offset - b.offset < b.fileSize;
+bool overlap(std::uint32_t a, std::uint32_t aSize, std::uint32_t b, std::uint32_t bSize) {
+    return aSize && bSize && (a <= b ? b - a < aSize : a - b < bSize);
+}
+
+unsigned instructionWidth(std::uint16_t firstParcel) {
+    if ((firstParcel & 3) != 3) return 2;
+    return (firstParcel & 0x1f) != 0x1f ? 4 : 0;
+}
+
+bool withinFileCode(const Segment& segment, std::uint32_t pc, unsigned width) {
+    return pc >= segment.address && within(segment.fileSize, pc - segment.address, width);
 }
 
 void copySegment(std::vector<std::uint8_t>& image, const std::vector<std::uint8_t>& elf,
@@ -69,11 +82,12 @@ bool isHex(std::string_view text) {
     return !text.empty() && text.find_first_not_of(kHexDigits) == text.npos;
 }
 
-std::uint32_t parseAddress(std::string_view text) {
-    std::uint32_t address;
-    const auto result = std::from_chars(text.data(), text.data() + text.size(), address, 16);
+std::uint32_t parseHex(std::string_view text) {
+    std::uint32_t value;
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), value, 16);
+    // Callers check for hexadecimal digits first, so only overflow is possible.
     if (result.ec != std::errc{}) badDisassembly("地址超出 32 位范围");
-    return address;
+    return value;
 }
 
 std::string hexAddress(std::uint32_t address) {
@@ -102,58 +116,92 @@ std::string instructionText(std::string_view text) {
     return result;
 }
 
-void readDisassembly(Program& program, std::string_view disassembly) {
-    while (!disassembly.empty()) {
+void readDisassembly(Program& program, const Segment& segment, std::string_view disassembly) {
+    program.disassembly.reserve(disassembly.size());
+    const unsigned alignment = program.compressed ? 2 : 4;
+    for (std::uint32_t line = 1; !disassembly.empty(); ++line) {
         const auto newline = disassembly.find('\n');
-        const auto row = trim(disassembly.substr(0, newline));
+        auto displayRow = disassembly.substr(0, newline);
         disassembly.remove_prefix(newline == disassembly.npos ? disassembly.size() : newline + 1);
+        if (!displayRow.empty() && displayRow.back() == '\r') displayRow.remove_suffix(1);
 
+        // GNU puts the host-side filename in the preamble (including drive letters on Windows).
+        const auto colon = displayRow.rfind(':');
+        const bool fileHeader = colon != displayRow.npos &&
+            trim(displayRow.substr(colon + 1)) == "file format elf32-littleriscv";
+        if (fileHeader) {
+            const auto separator = displayRow.substr(0, colon).find_last_of("/\\:");
+            if (separator != displayRow.npos) displayRow.remove_prefix(separator + 1);
+        }
+        program.disassembly.append(displayRow);
+        if (newline != disassembly.npos) program.disassembly.push_back('\n');
+        if (fileHeader) continue;
+
+        const auto row = trim(displayRow);
         const auto addressEnd = row.find_first_not_of(kHexDigits);
         if (addressEnd == 0 || addressEnd == row.npos) continue;
         const auto addressText = row.substr(0, addressEnd);
         const auto rest = trim(row.substr(addressEnd));
         if (rest.size() > 3 && rest.front() == '<' && rest.substr(rest.size() - 2) == ">:") {
             program.symbols.try_emplace(std::string(rest.substr(1, rest.size() - 3)),
-                                        parseAddress(addressText));
+                                        parseHex(addressText));
             continue;
         }
         if (rest.empty() || rest.front() != ':') continue;
 
-        const auto pc = parseAddress(addressText);
-        if (pc >= program.text.size()) {
-            badDisassembly("指令地址 " + hexAddress(pc) + " 超出代码段");
+        const auto pc = parseHex(addressText);
+        const auto fields = trim(rest.substr(1));
+        const auto raw = fields.substr(0, fields.find_first_of(kWhitespace));
+        if ((raw.size() != 4 && raw.size() != 8) || !isHex(raw)) {
+            badDisassembly("地址 " + hexAddress(pc) + " 缺少有效的原始机器码（4 或 8 位十六进制）");
         }
-        auto text = instructionText(rest.substr(1));
-        const std::string_view mnemonic = std::string_view(text).substr(0, text.find(' '));
-        if (text.empty() || ((mnemonic.size() == 4 || mnemonic.size() == 8) && isHex(mnemonic))) {
-            badDisassembly("地址 " + hexAddress(pc) + " 缺少指令文本或含有原始机器码列");
+        const unsigned width = raw.size() == 4 ? 2 : 4;
+        if (pc % 2 != 0) badDisassembly("指令地址 " + hexAddress(pc) + " 未按 2 字节对齐");
+        if (!withinFileCode(segment, pc, width)) {
+            badDisassembly("指令地址 " + hexAddress(pc) + " 超出文件支持的代码段");
+        }
+        const auto offset = pc - segment.address;
+        const auto half = le16(program.text, offset);
+        const auto encoded = width == 2 ? half : le32(program.text, offset);
+        if (parseHex(raw) != encoded) {
+            badDisassembly("地址 " + hexAddress(pc) + " 的机器码与 ELF 不一致");
+        }
+        auto text = instructionText(fields.substr(raw.size()));
+        if (text.empty() || text.front() == '#') {
+            badDisassembly("地址 " + hexAddress(pc) + " 缺少指令文本");
         }
 
-        // Objdump may render a zero padding word as two 16-bit unimp rows.
-        // Never accept split rows for a nonzero word.
-        if ((text == "unimp" || text == ".short 0x0000" || text == ".2byte 0x0000") &&
-            pc % 2 == 0 && le32(program.text, pc & ~std::uint32_t{3}) == 0) {
-            continue;
+        // Old GNU objdump can show an RV32I zero padding word as two 16-bit rows.
+        // Keep their display, but do not treat them as executable instructions.
+        if (!program.compressed && width == 2 && encoded == 0 &&
+            (text == "unimp" || text == ".short 0x0000" || text == ".2byte 0x0000")) {
+            const auto wordPc = pc & ~std::uint32_t{3};
+            if (withinFileCode(segment, wordPc, 4) && le32(program.text, wordPc - segment.address) == 0) {
+                continue;
+            }
         }
-        if (pc % 4 != 0) badDisassembly("指令地址 " + hexAddress(pc) + " 未按 4 字节对齐");
-        if (!program.sourceMap.try_emplace(pc, SourceLocation{pc / 4 + 1, std::move(text)}).second) {
-            badDisassembly("指令地址 " + hexAddress(pc) + " 重复");
+        if (width != instructionWidth(half) || width < alignment) {
+            badDisassembly("地址 " + hexAddress(pc) + " 的指令宽度与 ELF 编码或 RVC 标志不符");
         }
+        if (pc % alignment != 0) badDisassembly("指令地址 " + hexAddress(pc) + " 未按 4 字节对齐");
+
+        const auto next = program.sourceMap.lower_bound(pc);
+        if (next != program.sourceMap.end()) {
+            if (next->first == pc) badDisassembly("指令地址 " + hexAddress(pc) + " 重复");
+            if (next->first - pc < width) badDisassembly("地址 " + hexAddress(pc) + " 的指令范围重叠");
+        }
+        if (program.compressed && next != program.sourceMap.begin()) {
+            const auto previousPc = std::prev(next)->first;
+            if (pc - previousPc == 2 && instructionWidth(le16(program.text, previousPc - segment.address)) == 4) {
+                badDisassembly("地址 " + hexAddress(pc) + " 的指令范围重叠");
+            }
+        }
+        program.sourceMap.emplace_hint(next, pc, SourceLocation{line, std::move(text)});
     }
 
-    auto row = program.sourceMap.begin();
-    for (std::uint32_t pc = 0; pc < program.text.size(); pc += 4) {
-        const auto word = le32(program.text, pc);
-        if (word != 0 && ((word & 3) != 3 || (word & 0x1f) == 0x1f)) {
-            badDisassembly("地址 " + hexAddress(pc) + " 不是 32 位指令，请以 -march=rv32i 重新编译");
-        }
-        if (row != program.sourceMap.end() && row->first == pc) {
-            ++row;
-        } else if (word == 0) {
-            program.sourceMap.emplace_hint(row, pc, SourceLocation{pc / 4 + 1, ".word 0x00000000"});
-        } else {
-            badDisassembly("缺少地址 " + hexAddress(pc) + " 的指令");
-        }
+    // PT_LOAD can contain bytes that objdump -d never lists, such as ELF headers and rodata.
+    if (program.sourceMap.find(program.entry) == program.sourceMap.end()) {
+        badDisassembly("缺少入口地址 " + hexAddress(program.entry) + " 的指令");
     }
 }
 
@@ -168,8 +216,9 @@ Program loadCImage(const std::vector<std::uint8_t>& elf, std::string_view disass
         le16(elf, 18) != 243 || le32(elf, 20) != 1 || le16(elf, 40) != kElfHeaderSize) {
         badElf("需要小端 RISC-V ELF32 可执行文件，请检查链接器目标和输出类型");
     }
-    if (le32(elf, 36) != 0) {
-        badElf("不支持此 ELF 的 RISC-V 标志（如 RVC 或浮点 ABI），请使用 -march=rv32i -mabi=ilp32");
+    const auto elfFlags = le32(elf, 36);
+    if (elfFlags & ~kRvc) {
+        badElf("不支持此 ELF 的 RISC-V 标志（仅接受 RVC，不支持浮点 ABI 等标志），请使用 -mabi=ilp32");
     }
 
     std::size_t header = le32(elf, 28);
@@ -184,9 +233,11 @@ Program loadCImage(const std::vector<std::uint8_t>& elf, std::string_view disass
     Segment data;
     bool haveData = false;
     for (unsigned i = 0; i < count; ++i, header += kProgramHeaderSize) {
-        if (le32(elf, header) != kLoad) continue;
-        const auto address = le32(elf, header + 8);
-        const Segment segment{le32(elf, header + 4), le32(elf, header + 16), le32(elf, header + 20)};
+        const auto type = le32(elf, header);
+        if (type == kDynamic || type == kInterp) badElf("需要静态链接的 ELF，请使用 -static");
+        if (type != kLoad) continue;
+        const Segment segment{le32(elf, header + 4), le32(elf, header + 8),
+                              le32(elf, header + 16), le32(elf, header + 20)};
         const auto flags = le32(elf, header + 24);
         const auto align = le32(elf, header + 28);
         if (segment.fileSize > segment.memorySize || segment.memorySize > kMaxSegmentSize ||
@@ -202,33 +253,49 @@ Program loadCImage(const std::vector<std::uint8_t>& elf, std::string_view disass
             haveData = true;
             continue;
         }
-        if (align > 1 && address % align != segment.offset % align) {
+        if (align > 1 && segment.address % align != segment.offset % align) {
             badElf("加载段地址与文件偏移的对齐不一致，请检查链接脚本");
         }
-        if (address == 0 && flags == (kRead | kExecute)) {
-            if (text.memorySize || !segment.fileSize || segment.fileSize % 4 || segment.memorySize % 4) {
-                badElf("需要一个非空且按 4 字节对齐的代码加载段，请检查链接脚本并使用 -march=rv32i");
+        if (std::uint64_t(segment.address) + segment.memorySize > kAddressSpaceSize) {
+            badElf("加载段超出 32 位地址空间，请检查链接脚本");
+        }
+        if (flags == (kRead | kExecute)) {
+            if (text.memorySize || !segment.fileSize) {
+                badElf("需要一个非空的代码加载段，请检查链接脚本的 PHDRS");
             }
             text = segment;
-        } else if (address == kDataBase && flags == (kRead | kWrite)) {
+        } else if (flags == (kRead | kWrite)) {
             if (haveData) badElf("数据加载段重复，请检查链接脚本的 PHDRS");
             haveData = true;
             data = segment;
         } else {
-            badElf("加载段地址或权限不受支持：请将只读可执行代码置于 0x0，读写数据置于 0x10000000");
+            badElf("加载段权限不受支持：请使用只读可执行的代码段和读写数据段");
         }
     }
     if (!text.memorySize) badElf("缺少代码加载段，请检查链接脚本");
-    if (overlap(text, data)) badElf("代码段与数据段在文件中重叠，请检查链接脚本");
+    if (overlap(text.offset, text.fileSize, data.offset, data.fileSize)) {
+        badElf("代码段与数据段在文件中重叠，请检查链接脚本");
+    }
+    if (overlap(text.address, text.memorySize, data.address, data.memorySize)) {
+        badElf("代码段与数据段在内存中重叠，请检查链接脚本");
+    }
 
     Program program;
+    program.compiled = true;
+    program.compressed = (elfFlags & kRvc) != 0;
+    program.textBase = text.address;
+    if (data.memorySize) program.dataBase = data.address;
     program.entry = le32(elf, 24);
-    if (program.entry % 4 != 0 || !within(text.fileSize, program.entry, 4)) {
-        badElf("入口地址必须指向代码段中完整且按 4 字节对齐的指令，请检查链接脚本的 ENTRY");
+    const unsigned alignment = program.compressed ? 2 : 4;
+    const auto entryWidth = withinFileCode(text, program.entry, 2)
+        ? instructionWidth(le16(elf, std::size_t(text.offset) + (program.entry - text.address))) : 0;
+    if (program.entry % alignment != 0 || entryWidth < alignment ||
+        !withinFileCode(text, program.entry, entryWidth)) {
+        badElf("入口地址必须指向代码段文件内容中完整且对齐的指令，请检查链接脚本的 ENTRY 和 -march");
     }
     copySegment(program.text, elf, text);
     copySegment(program.data, elf, data);
-    readDisassembly(program, disassembly);
+    readDisassembly(program, text, disassembly);
     return program;
 }
 

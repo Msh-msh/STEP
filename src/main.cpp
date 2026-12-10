@@ -96,6 +96,7 @@ struct Session {
     std::mutex lock;
     step::Simulator sim;
     std::string source;
+    std::string disassembly;
     std::string_view language = "asm";
     json sourceMap = json::array();
     std::vector<std::uint32_t> breakpoints;
@@ -104,6 +105,7 @@ struct Session {
         auto response = sim.getSnapshotJson();
         response["source"] = source;
         response["sourceMap"] = sourceMap;
+        if (language == "c") response["disassembly"] = disassembly;
         response["breakpoints"] = breakpoints;
         response["language"] = language;
         return response;
@@ -115,6 +117,7 @@ struct Session {
         map.get_ref<json::array_t&>().reserve(program.sourceMap.size());
         for (const auto& [pc, loc] : program.sourceMap)
             map.push_back({{"pc", pc}, {"line", loc.line}, {"text", loc.text}});
+        disassembly = std::move(program.disassembly);
         sim.loadProgram(std::move(program));
         sim.setBreakpoints(requested);
         breakpoints = std::move(requested);
@@ -125,7 +128,7 @@ struct Session {
     }
 };
 
-void bindApi(httplib::Server& server, Session& session, const std::filesystem::path& runtime, int port) {
+void bindApi(httplib::Server& server, Session& session, int port) {
     const auto get = [&](const char* path, auto action) {
         server.Get(path, [&session, action](const Request& req, Response& res) {
             try {
@@ -187,11 +190,11 @@ void bindApi(httplib::Server& server, Session& session, const std::filesystem::p
         auto requested = body.contains("breakpoints") ? lines(body["breakpoints"]) : std::vector<std::uint32_t>{};
         return session.load(step::assemble(text), text, "asm", std::move(requested));
     });
-    post("/api/compile", [&session, runtime](const json& body) {
+    post("/api/compile", [&session](const json& body) {
         const auto source = body.find("source");
         if (source == body.end() || !source->is_string()) throw std::invalid_argument("源代码必须为字符串");
         const auto& text = source->get_ref<const std::string&>();
-        return session.load(step::compileC(text, runtime), text, "c");
+        return session.load(step::compileC(text), text, "c");
     }, true);
     post("/api/step", [&session](const json&) {
         session.sim.stepCycle();
@@ -263,7 +266,7 @@ int main(int argc, char** argv) {
         std::cerr << "无法加载网页资源：" << web << '\n';
         return 1;
     }
-    bindApi(server, session, exe.parent_path() / "runtime", port);
+    bindApi(server, session, port);
     server.set_error_handler([](const Request& req, Response& res) {
         if (req.path.compare(0, 5, "/api/") == 0 && res.body.empty()) {
             const auto status = res.status;

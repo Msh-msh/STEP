@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <spawn.h>
 #include <sys/stat.h>
@@ -23,9 +24,9 @@ namespace {
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
 
-constexpr char kGcc[] = "/usr/bin/riscv64-unknown-elf-gcc";
-constexpr char kObjdump[] = "/usr/bin/riscv64-unknown-elf-objdump";
-constexpr char kPicolibc[] = "/usr/lib/picolibc/riscv64-unknown-elf";
+constexpr char kToolchainName[] = "riscv64-unknown-elf-gcc-8.3.0-2020.04.1-x86_64-linux-ubuntu14";
+constexpr char kGcc[] = "/toolchain/bin/riscv64-unknown-elf-c++";
+constexpr char kObjdump[] = "/toolchain/bin/riscv64-unknown-elf-objdump";
 constexpr auto kFileLimit = 8u * 1024 * 1024;
 constexpr auto kDiagnosticLimit = 32u * 1024;
 
@@ -104,24 +105,31 @@ std::optional<std::uint32_t> diagnosticLine(std::string_view text) {
     return std::nullopt;
 }
 
-void requireToolchain(const fs::path& runtime) {
-    for (const auto* path : {"/usr/bin/bwrap", "/usr/bin/prlimit", kGcc, kObjdump, kInterpreter}) {
+fs::path requireToolchain() {
+    for (const auto* path : {"/usr/bin/bwrap", "/usr/bin/prlimit", kInterpreter}) {
         if (::access(path, X_OK) != 0)
-            throw CCompileError("缺少 C 编译工具，请在 WSL 安装 gcc-riscv64-unknown-elf、binutils-riscv64-unknown-elf、picolibc-riscv64-unknown-elf 和 bubblewrap。", true);
+            throw CCompileError("缺少隔离编译工具，请在 WSL 安装 Bubblewrap 并检查本机动态链接器。", true);
     }
-    for (const auto* part : {"abi.h", "start.S", "console.c", "layout.ld"}) {
-        if (::access((runtime / part).c_str(), R_OK) != 0)
-            throw CCompileError("缺少 C 运行时资源，请重新构建 STEP。", true);
-    }
-    if (::access((fs::path(kPicolibc) / "lib/rv32i/ilp32/libc.a").c_str(), R_OK) != 0)
-        throw CCompileError("缺少 Picolibc 的 RV32I 标准库，请在 WSL 安装 picolibc-riscv64-unknown-elf。", true);
+    fs::path root;
+    if (const char* configured = std::getenv("STEP_RIPES_TOOLCHAIN"); configured && *configured)
+        root = configured;
+    else if (const char* home = std::getenv("HOME"); home && *home)
+        root = fs::path(home) / ".local/opt" / kToolchainName;
+    std::error_code error;
+    if (!root.empty()) root = fs::canonical(root, error);
+    if (error || root.empty() || root == root.root_path() ||
+        ::access((root / "bin/riscv64-unknown-elf-c++").c_str(), X_OK) != 0 ||
+        ::access((root / "bin/riscv64-unknown-elf-objdump").c_str(), X_OK) != 0 ||
+        ::access((root / "libexec/gcc/riscv64-unknown-elf/8.3.0/cc1").c_str(), X_OK) != 0)
+        throw CCompileError("未找到 SiFive GCC 8.3.0-2020.04.1 Linux 工具链，请按 README 安装或设置 STEP_RIPES_TOOLCHAIN。", true);
+    return root;
 }
 
-std::vector<std::string> sandbox(const fs::path& work, const fs::path& runtime) {
+std::vector<std::string> sandbox(const fs::path& work, const fs::path& toolchain) {
     std::vector<std::string> args{
         "/usr/bin/prlimit", "--as=805306368:805306368", "--cpu=5:5", "--fsize=8388608:8388608", "--core=0:0", "--nofile=128:128",
         "--", "/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session",
-        "--clearenv", "--setenv", "PATH", "/usr/bin", "--setenv", "LC_ALL", "C", "--setenv", "TMPDIR", "/tmp",
+        "--clearenv", "--setenv", "PATH", "/toolchain/bin", "--setenv", "LC_ALL", "C", "--setenv", "TMPDIR", "/tmp",
         "--dev", "/dev", "--size", "67108864", "--tmpfs", "/tmp", "--symlink", "usr/lib", "/lib",
     };
     const auto readonly = [&](std::string_view path) {
@@ -129,12 +137,7 @@ std::vector<std::string> sandbox(const fs::path& work, const fs::path& runtime) 
     };
     readonly(kLibraryDir);
     readonly(kInterpreter);
-    readonly("/usr/lib/gcc/riscv64-unknown-elf");
-    readonly("/usr/lib/riscv64-unknown-elf");
-    readonly(kPicolibc);
-    readonly(kGcc);
-    readonly(kObjdump);
-    args.insert(args.end(), {"--ro-bind", runtime.string(), "/runtime", "--bind", work.string(), "/work", "--chdir", "/work", "--"});
+    args.insert(args.end(), {"--ro-bind", toolchain.string(), "/toolchain", "--bind", work.string(), "/work", "--chdir", "/work", "--"});
     return args;
 }
 
@@ -206,10 +209,10 @@ CCompileError::CCompileError(const std::string& message, bool unavailable, std::
                              std::optional<std::uint32_t> line)
     : std::runtime_error(message), unavailable(unavailable), diagnostics(std::move(diagnostics)), line(line) {}
 
-Program compileC(std::string_view source, const std::filesystem::path& runtime) {
+Program compileC(std::string_view source) {
     if (source.size() > kCSourceLimit) throw CCompileError("C 源码不能超过 128 KiB。");
     if (source.find_first_not_of(" \t\r\n\v\f") == source.npos) throw CCompileError("请输入 C 源码。");
-    requireToolchain(runtime);
+    const auto toolchain = requireToolchain();
     const Workspace job;
     {
         std::ofstream file(job.path / "main.c", std::ios::binary);
@@ -218,32 +221,22 @@ Program compileC(std::string_view source, const std::filesystem::path& runtime) 
         if (!file) throw CCompileError("无法写入临时 C 源文件", true);
     }
 
-    auto args = sandbox(job.path, runtime);
-    args.insert(args.end(), {kGcc, "-march=rv32i", "-mabi=ilp32", "-mno-relax", "-mstrict-align", "-msmall-data-limit=0",
-                             "-std=c17", "-O0", "-ffunction-sections", "-fdata-sections", "-fno-pie", "-no-pie",
-                             "-fno-stack-protector", "-fdiagnostics-color=never", "-Werror=implicit-function-declaration",
-                             "-nostdlib", "-isystem", std::string(kPicolibc) + "/include",
-                             "-L" + std::string(kPicolibc) + "/lib/rv32i/ilp32",
-                             "-Wl,--gc-sections,--no-relax,-T,/runtime/layout.ld", "-o", "program.elf",
-                             "/runtime/start.S", "main.c", "/runtime/console.c", "-Wl,--start-group", "-lc", "-lm", "-lgcc", "-Wl,--end-group"});
+    auto args = sandbox(job.path, toolchain);
+    args.insert(args.end(), {kGcc, "-march=rv32imc", "-mabi=ilp32", "-O0", "-g", "-x", "c",
+                             "main.c", "-o", "program.elf", "-static", "-lm"});
     runTool(std::move(args), job.path, "C 编译或链接失败，请查看编译诊断。");
 
-    args = sandbox(job.path, runtime);
-    args.insert(args.end(), {kObjdump, "-d", "-z", "--no-show-raw-insn", "-j", ".text", "program.elf"});
+    args = sandbox(job.path, toolchain);
+    args.insert(args.end(), {kObjdump, "-d", "-z", "-M", "numeric", "program.elf"});
     runTool(std::move(args), job.path, "无法反汇编 C 编译产物。");
-    Program program;
     try {
-        program = loadCImage(readFile<std::vector<std::uint8_t>>(job.path / "program.elf", kFileLimit),
-                             readFile<std::string>(job.path / "tool.out", kFileLimit));
+        return loadCImage(readFile<std::vector<std::uint8_t>>(job.path / "program.elf", kFileLimit),
+                          readFile<std::string>(job.path / "tool.out", kFileLimit));
     } catch (const CCompileError&) {
         throw;
     } catch (const std::runtime_error& error) {
         throw CCompileError(error.what());
     }
-    const auto exit = program.symbols.find("_exit");
-    if (exit == program.symbols.end()) throw CCompileError("C 编译产物缺少退出入口。");
-    program.cExitPc = exit->second;
-    return program;
 }
 
 }  // namespace step

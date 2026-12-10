@@ -19,9 +19,10 @@ std::string hexAddress(std::uint32_t value) {
     return "0x" + std::string(digits, end);
 }
 
-std::string instructionText(std::uint32_t word, std::uint32_t pc) {
+std::string instructionText(std::uint32_t word, unsigned width, std::uint32_t pc, bool allowM) {
     using Instruction = pipeline::InstructionBase;
-    const auto ins = pipeline::decodeWord(word);
+    const auto ins = width == 2 ? pipeline::decodeCompressed(static_cast<std::uint16_t>(word))
+                               : pipeline::decodeWord(word, allowM);
     const std::string name(ins.mnemonic());
     const auto reg = [](unsigned index) { return "x" + std::to_string(index); };
     const auto immediate = ins.imm < 0x80000000u ? std::int64_t{ins.imm} : std::int64_t{ins.imm} - 0x100000000LL;
@@ -48,7 +49,7 @@ std::string instructionText(std::uint32_t word, std::uint32_t pc) {
         case Instruction::System:
             return name;
         case Instruction::Invalid:
-            return ".word " + hexAddress(word);
+            return (width == 2 ? ".2byte " : ".word ") + hexAddress(word);
     }
     return name;
 }
@@ -64,7 +65,7 @@ json Simulator::latchJson(const Packet& packet, Stage stage) const {
     if (!packet) return nullptr;
     const auto& ins = packet.inst;
     auto value = sourceJson(packet.pc);
-    value.update({{"id", packet.id}, {"word", ins.inst}, {"mnemonic", ins.mnemonic()},
+    value.update({{"id", packet.id}, {"word", packet.word}, {"width", packet.width}, {"mnemonic", ins.mnemonic()},
                   {"predictedPC", packet.predictedPC}, {"memRead", ins.load()}, {"memWrite", ins.store()},
                   {"regWrite", ins.writes() && ins.rd != 0}, {"branch", ins.branch()}, {"jump", ins.jump()}});
     if (ins.has_op1()) value["rs1"] = ins.rs1;
@@ -107,9 +108,9 @@ json Simulator::getSnapshotJson() const {
             stages.push_back(nullptr);
             continue;
         }
-        const bool fetched = (s.pc & 3u) == 0 && inText(s.pc);
         stages.push_back({{"id", s.id}, {"pc", s.pc}, {"state", kSlotStates[static_cast<unsigned>(s.stage)]},
-                          {"text", fetched ? json(instructionText(s.word, s.pc)) : json(nullptr)}});
+                          {"word", s.word}, {"width", s.width},
+                          {"text", s.width ? json(instructionText(s.word, s.width, s.pc, program_.compiled)) : json(nullptr)}});
     }
     return {
         {"loaded", loaded_}, {"halted", terminal()}, {"pc", pc_},

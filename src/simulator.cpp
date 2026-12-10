@@ -1,6 +1,5 @@
 // Five-stage tick adapted from Alex Chi's Session.cpp and Pipeline/* (MIT).
 #include "simulator.hpp"
-#include "runtime/abi.h"
 
 #include "pipeline/Module/ALU.h"
 
@@ -11,6 +10,10 @@
 
 namespace step {
 namespace {
+
+constexpr std::uint64_t kAddressSpace = std::uint64_t{1} << 32;
+constexpr std::uint32_t kHeapCeiling = kStackTop - kMaxSegmentSize;
+constexpr std::size_t kOutputLimit = 16u * 1024;
 
 std::string hex(std::uint32_t value) {
     std::ostringstream out;
@@ -49,8 +52,15 @@ void Simulator::reset() {
     fetchStopped_ = false;
     latches_ = {};
     memory_.clear();
-    memory_.load(0, program_.text);
-    memory_.load(kDataBase, program_.data);
+    memory_.load(program_.textBase, program_.text);
+    memory_.load(program_.dataBase, program_.data);
+    heapBase_ = heapBreak_ = 0;
+    if (program_.compiled) {
+        const auto textEnd = std::uint64_t{program_.textBase} + program_.text.size();
+        const auto dataEnd = program_.data.empty() ? 0 : std::uint64_t{program_.dataBase} + program_.data.size();
+        const auto end = (std::max(textEnd, dataEnd) + 15) & ~std::uint64_t{15};
+        if (end < kHeapCeiling) heapBase_ = heapBreak_ = static_cast<std::uint32_t>(end);
+    }
     regs_.fill(0);
     if (loaded_) regs_[2] = kStackTop;
     bht_.fill(1); // Weakly not taken.
@@ -87,40 +97,52 @@ bool Simulator::terminal() const {
     return reason_ == Reason::Halted || reason_ == Reason::Fault || reason_ == Reason::CycleLimit;
 }
 
-bool Simulator::inText(std::uint32_t pc) const {
-    return std::uint64_t{pc} + 4 <= program_.text.size();
+bool Simulator::inText(std::uint32_t pc, unsigned width) const {
+    return pc >= program_.textBase && std::uint64_t{pc - program_.textBase} + width <= program_.text.size();
 }
 
 bool Simulator::hasFetch() const {
-    return loaded_ && !fetchStopped_ && pc_ != program_.text.size();
+    return loaded_ && !fetchStopped_ && (program_.compiled ||
+           pc_ != std::uint64_t{program_.textBase} + program_.text.size());
 }
 
 bool Simulator::predictsTaken(std::uint32_t pc) const {
     if (config_.predictor == Predictor::Taken) return true;
-    return config_.predictor == Predictor::Bht && bht_[(pc / 4) % bht_.size()] >= 2;
+    return config_.predictor == Predictor::Bht && bht_[(pc / instructionAlignment()) % bht_.size()] >= 2;
 }
 
 void Simulator::reportBranch(const Packet& packet) {
     ++branches_;
     if (packet.predictedTaken == packet.taken) ++correct_;
     if (config_.predictor != Predictor::Bht) return;
-    auto& counter = bht_[(packet.pc / 4) % bht_.size()];
+    auto& counter = bht_[(packet.pc / instructionAlignment()) % bht_.size()];
     if (packet.taken && counter < 3) ++counter;
     if (!packet.taken && counter > 0) --counter;
 }
 
-// IF: fetch a machine word and compute the speculative successor, as in upstream Fetch.
+// IF: fetch the encoded parcels and compute the speculative successor.
 Simulator::Packet Simulator::fetch() const {
     Packet out;
     if (!hasFetch()) return out;
     out.id = nextId_;
     out.pc = pc_;
-    out.predictedPC = pc_ + 4;
-    if ((pc_ & 3u) != 0 || !inText(pc_)) {
+    const auto alignment = instructionAlignment();
+    if (pc_ % alignment != 0 || !inText(pc_, alignment)) {
         out.stop = Stop::FetchAddress;
         return out;
     }
-    out.inst = pipeline::decodeWord(memory_.read(pc_, 4));
+    const auto first = memory_.read(pc_, 2);
+    const bool shortInstruction = program_.compressed && (first & 3u) != 3u;
+    if (!shortInstruction && !inText(pc_, 4)) {
+        out.stop = Stop::FetchAddress;
+        return out;
+    }
+    out.width = shortInstruction ? 2 : 4;
+    // With IALIGN=16, a 32-bit instruction may straddle two memory pages.
+    out.word = shortInstruction ? first : first | (memory_.read(pc_ + 2, 2) << 16);
+    out.inst = shortInstruction ? pipeline::decodeCompressed(static_cast<std::uint16_t>(first))
+                                : pipeline::decodeWord(out.word, program_.compiled);
+    out.predictedPC = pc_ + out.width;
     if (out.inst.t == pipeline::InstructionBase::Invalid) out.stop = Stop::Illegal;
     if (out.inst.branch()) out.predictedTaken = predictsTaken(pc_);
     if (out.inst.t == pipeline::InstructionBase::J || out.predictedTaken)
@@ -179,7 +201,7 @@ Simulator::Packet Simulator::execute(const Packet& incoming) {
         if (inst.has_op2()) signals_.fwdB = forwardOperand(inst.rs2, out.opB, incoming, 'B');
     }
     pipeline::ALU alu;
-    out.actualPC = out.pc + 4;
+    out.actualPC = out.pc + out.width;
     switch (inst.t) {
         case Inst::R: out.aluOut = alu.get_r(inst.opcode, inst.funct3, out.opA, out.opB, inst.funct7); break;
         case Inst::I:
@@ -198,8 +220,8 @@ Simulator::Packet Simulator::execute(const Packet& incoming) {
         case Inst::Fence: break; // No outstanding memory operations in this core.
         case Inst::Invalid: out.stop = Stop::Illegal; break;
     }
-    if ((out.actualPC & 3u) != 0) out.stop = Stop::JumpAlignment;
-    out.value = inst.jump() ? out.pc + 4 : out.aluOut;
+    if (out.actualPC % instructionAlignment() != 0) out.stop = Stop::JumpAlignment;
+    out.value = inst.jump() ? out.pc + out.width : out.aluOut;
     return out;
 }
 
@@ -216,34 +238,78 @@ Simulator::Packet Simulator::memoryAccess(const Packet& incoming) {
         if (out.inst.funct3 < 2) out.value = signExtend(out.value, width);
     } else {
         signals_.memWrite = true;
-        if (program_.cExitPc && width == 1 && out.aluOut == STEP_CONSOLE_ADDRESS) {
-            constexpr auto outputLimit = 16u * 1024;
-            if (output_.size() < outputLimit) output_.push_back(static_cast<char>(out.opB & 0xffu));
-            else outputTruncated_ = true;
-        } else {
-            memory_.write(out.aluOut, width, out.opB);
-        }
+        memory_.write(out.aluOut, width, out.opB);
     }
     return out;
+}
+
+// Minimal Newlib ABI. These operations affect only simulated memory and output.
+void Simulator::commitEcall(const Packet& packet) {
+    const auto a0 = regs_[10], a1 = regs_[11], a2 = regs_[12];
+    const bool stdio = a0 <= 2;
+    constexpr std::uint32_t badFd = 0u - 9, badAddress = 0u - 14, invalid = 0u - 22;
+    std::uint32_t result = 0u - 38; // ENOSYS; never call the host OS.
+    switch (regs_[17]) {
+        case 57: result = stdio ? 0 : badFd; break; // close
+        case 62: result = stdio ? 0u - 29 : badFd; break; // lseek: ESPIPE
+        case 63: result = a0 == 0 ? 0 : badFd; break; // read: stdin is EOF
+        case 64: { // write to stdout or stderr
+            if (a0 != 1 && a0 != 2) { result = badFd; break; }
+            if (a2 > 0x7fffffffu) { result = invalid; break; }
+            if (std::uint64_t{a1} + a2 > kAddressSpace) { result = badAddress; break; }
+            const auto count = std::min<std::size_t>(a2, kOutputLimit - output_.size());
+            const auto start = output_.size();
+            output_.resize(start + count);
+            for (std::size_t i = 0; i < count; ++i)
+                output_[start + i] = static_cast<char>(memory_.read(a1 + static_cast<std::uint32_t>(i), 1));
+            outputTruncated_ |= count < a2;
+            result = a2;
+            break;
+        }
+        case 80: { // fstat: SiFive Newlib's RV32 syscall stat layout.
+            constexpr unsigned statSize = 112, modeOffset = 16;
+            if (!stdio) { result = badFd; break; }
+            if (a1 == 0 || std::uint64_t{a1} + statSize > kAddressSpace) { result = badAddress; break; }
+            for (unsigned i = 0; i < statSize; ++i) memory_.write(a1 + i, 1, 0);
+            memory_.write(a1 + modeOffset + 1, 1, 0x20); // S_IFCHR = 0x2000 (little-endian).
+            result = 0;
+            break;
+        }
+        case 93: // exit
+            pc_ = packet.pc;
+            reason_ = Reason::Halted;
+            exitCode_ = static_cast<std::int32_t>(a0 >= 0x80000000u ? std::int64_t{a0} - 0x100000000LL : a0);
+            detail_ = "C 程序已退出";
+            return;
+        case 214: // brk: query or change the bounded guest heap.
+            if (heapBase_ && a0 >= heapBase_ && a0 <= kHeapCeiling && a0 - heapBase_ <= kMaxSegmentSize)
+                heapBreak_ = a0;
+            result = heapBreak_;
+            break;
+    }
+    regs_[10] = result;
+    lastWrite_ = 10;
+    signals_.regWrite = true;
+    ++retired_;
+    pc_ = packet.pc + packet.width;
+    fetchStopped_ = false;
 }
 
 // WB: commit only non-trapping instructions. x0 is never a destination.
 void Simulator::writeBack(const Packet& incoming) {
     if (!incoming) return;
+    if (program_.compiled && incoming.stop == Stop::Ecall) {
+        commitEcall(incoming);
+        return;
+    }
     if (incoming.stop != Stop::None) {
         pc_ = incoming.pc;
         fetchStopped_ = true;
         reason_ = incoming.stop == Stop::Ecall || incoming.stop == Stop::Ebreak ? Reason::Halted : Reason::Fault;
-        if (incoming.stop == Stop::Ebreak && program_.cExitPc == incoming.pc) {
-            const auto value = static_cast<std::int64_t>(regs_[10]);
-            exitCode_ = static_cast<std::int32_t>(value >= 0x80000000LL ? value - 0x100000000LL : value);
-            detail_ = "C 程序已退出";
-            return;
-        }
         switch (incoming.stop) {
             case Stop::Ecall: detail_ = "ECALL"; break;
             case Stop::Ebreak: detail_ = "EBREAK"; break;
-            case Stop::Illegal: detail_ = "非法指令 " + hex(incoming.inst.inst); break;
+            case Stop::Illegal: detail_ = "非法指令 " + hex(incoming.word); break;
             case Stop::FetchAddress: detail_ = "取指越过代码段或 PC 无效"; break;
             case Stop::JumpAlignment: detail_ = "跳转目标未对齐 " + hex(incoming.actualPC); break;
             case Stop::LoadAlignment: detail_ = "读取地址未对齐 " + hex(incoming.aluOut); break;
@@ -276,6 +342,7 @@ void Simulator::stepCycle() {
     // Keep upstream Session::tick's WB -> MEM -> EX -> ID -> IF evaluation order.
     signals_.writeback = static_cast<bool>(curr.memWb);
     frame.slots[4] = slot(curr.memWb, Stage::WB);
+    const bool returningFromSyscall = program_.compiled && curr.memWb.stop == Stop::Ecall;
     writeBack(curr.memWb);
     if (!terminal()) {
         signals_.memory = static_cast<bool>(curr.exMem);
@@ -319,7 +386,8 @@ void Simulator::stepCycle() {
                          "」在 ID 等待「" + describe(*producer) + "」将 x" + std::to_string(blocked) + " 写回。");
         } else {
             frame.slots[1] = slot(id, squash ? Stage::Flush : Stage::ID);
-            auto fetched = fetch();
+            // Check any breakpoint at the return PC at the start of the next clock.
+            auto fetched = returningFromSyscall ? Packet{} : fetch();
             if (fetched) {
                 signals_.fetch = true;
                 ++nextId_;
@@ -342,8 +410,9 @@ void Simulator::stepCycle() {
                     fetchStopped_ = true;
                     const auto& stopped = memFault ? next.memWb : next.exMem;
                     const auto squashed = younger + static_cast<unsigned>(memFault && static_cast<bool>(curr.idEx));
-                    diagnose(EventKind::Flush, "终止冲刷：「" + describe(stopped) + "」停止取指，丢弃 " +
-                             std::to_string(squashed) + " 条较年轻的指令。");
+                    const bool syscall = program_.compiled && stopped.stop == Stop::Ecall;
+                    diagnose(EventKind::Flush, std::string(syscall ? "系统调用冲刷：「" : "终止冲刷：「") +
+                             describe(stopped) + "」停止取指，丢弃 " + std::to_string(squashed) + " 条较年轻的指令。");
                 }
             } else {
                 next.idEx = decode(id);
@@ -413,7 +482,7 @@ std::string Simulator::targetName(std::uint32_t address) const {
 }
 
 Simulator::Slot Simulator::slot(const Packet& packet, Stage stage) {
-    return {packet.id, packet.pc, packet.inst.inst, stage};
+    return {packet.id, packet.pc, packet.word, stage, packet.width};
 }
 
 }  // namespace step

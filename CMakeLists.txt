@@ -33,7 +33,6 @@ endif()
 set_target_properties(step_sim PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<0:>")
 add_custom_target(step_web
     COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/web" "${CMAKE_CURRENT_BINARY_DIR}/web"
-    COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime" "${CMAKE_CURRENT_BINARY_DIR}/runtime"
     VERBATIM
 )
 add_dependencies(step_sim step_web)
@@ -48,15 +47,22 @@ if(BUILD_TESTING)
     target_link_libraries(step_simulator_test PRIVATE step_core)
     add_test(NAME pipeline COMMAND step_simulator_test)
 
+    add_executable(step_rv32imc_decoder_test tests/rv32imc_decoder_test.cpp)
+    target_link_libraries(step_rv32imc_decoder_test PRIVATE step_core)
+    add_test(NAME rv32imc_decoder COMMAND step_rv32imc_decoder_test)
+
     add_executable(step_c_image_test tests/c_image_test.cpp)
     target_link_libraries(step_c_image_test PRIVATE step_core)
     add_test(NAME c_image COMMAND step_c_image_test)
 
     add_executable(step_c_compiler_test tests/c_compiler_test.cpp)
     target_link_libraries(step_c_compiler_test PRIVATE step_core)
-    if(EXISTS "/usr/bin/bwrap" AND EXISTS "/usr/bin/riscv64-unknown-elf-gcc" AND
-       EXISTS "/usr/bin/riscv64-unknown-elf-objdump" AND
-       EXISTS "/usr/lib/picolibc/riscv64-unknown-elf/lib/rv32i/ilp32/libc.a")
-        add_test(NAME c_compiler COMMAND step_c_compiler_test "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime")
+    set(step_ripes_root "$ENV{STEP_RIPES_TOOLCHAIN}")
+    if(step_ripes_root STREQUAL "")
+        set(step_ripes_root "$ENV{HOME}/.local/opt/riscv64-unknown-elf-gcc-8.3.0-2020.04.1-x86_64-linux-ubuntu14")
+    endif()
+    if(EXISTS "/usr/bin/bwrap" AND EXISTS "${step_ripes_root}/bin/riscv64-unknown-elf-c++" AND
+       EXISTS "${step_ripes_root}/bin/riscv64-unknown-elf-objdump")
+        add_test(NAME c_compiler COMMAND step_c_compiler_test)
     endif()
 endif()
