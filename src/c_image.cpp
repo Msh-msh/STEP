@@ -117,40 +117,38 @@ std::string instructionText(std::string_view text) {
 }
 
 void readDisassembly(Program& program, const Segment& segment, std::string_view disassembly) {
-    program.disassembly.reserve(disassembly.size());
+    auto& listing = program.disassembly;
+    listing.reserve(disassembly.size());
+    std::uint32_t line = 0;
+    const auto startRow = [&](std::uint32_t address) {
+        if (line++ != 0) listing.push_back('\n');
+        char digits[8];
+        const auto end = std::to_chars(digits, digits + sizeof(digits), address, 16).ptr;
+        const auto length = static_cast<std::size_t>(end - digits);
+        listing.append(sizeof(digits) - length, '0').append(digits, length);
+    };
     const unsigned alignment = program.compressed ? 2 : 4;
-    for (std::uint32_t line = 1; !disassembly.empty(); ++line) {
+    while (!disassembly.empty()) {
         const auto newline = disassembly.find('\n');
-        auto displayRow = disassembly.substr(0, newline);
+        const auto row = trim(disassembly.substr(0, newline));
         disassembly.remove_prefix(newline == disassembly.npos ? disassembly.size() : newline + 1);
-        if (!displayRow.empty() && displayRow.back() == '\r') displayRow.remove_suffix(1);
-
-        // GNU puts the host-side filename in the preamble (including drive letters on Windows).
-        const auto colon = displayRow.rfind(':');
-        const bool fileHeader = colon != displayRow.npos &&
-            trim(displayRow.substr(colon + 1)) == "file format elf32-littleriscv";
-        if (fileHeader) {
-            const auto separator = displayRow.substr(0, colon).find_last_of("/\\:");
-            if (separator != displayRow.npos) displayRow.remove_prefix(separator + 1);
-        }
-        program.disassembly.append(displayRow);
-        if (newline != disassembly.npos) program.disassembly.push_back('\n');
-        if (fileHeader) continue;
-
-        const auto row = trim(displayRow);
+        const auto preambleColon = row.rfind(':');
+        if (preambleColon != row.npos && trim(row.substr(preambleColon + 1)) == "file format elf32-littleriscv") continue;
         const auto addressEnd = row.find_first_not_of(kHexDigits);
         if (addressEnd == 0 || addressEnd == row.npos) continue;
         const auto addressText = row.substr(0, addressEnd);
         const auto rest = trim(row.substr(addressEnd));
         if (rest.size() > 3 && rest.front() == '<' && rest.substr(rest.size() - 2) == ">:") {
-            program.symbols.try_emplace(std::string(rest.substr(1, rest.size() - 3)),
-                                        parseHex(addressText));
+            const auto address = parseHex(addressText);
+            program.symbols.try_emplace(std::string(rest.substr(1, rest.size() - 3)), address);
+            startRow(address);
+            listing.append(" ").append(rest);
             continue;
         }
         if (rest.empty() || rest.front() != ':') continue;
 
-        const auto pc = parseHex(addressText);
         const auto fields = trim(rest.substr(1));
+        const auto pc = parseHex(addressText);
         const auto raw = fields.substr(0, fields.find_first_of(kWhitespace));
         if ((raw.size() != 4 && raw.size() != 8) || !isHex(raw)) {
             badDisassembly("地址 " + hexAddress(pc) + " 缺少有效的原始机器码（4 或 8 位十六进制）");
@@ -170,6 +168,10 @@ void readDisassembly(Program& program, const Segment& segment, std::string_view 
         if (text.empty() || text.front() == '#') {
             badDisassembly("地址 " + hexAddress(pc) + " 缺少指令文本");
         }
+        const auto appendInstruction = [&] {
+            startRow(pc);
+            listing.append(":  ").append(raw).append(8 - raw.size() + 2, ' ').append(text);
+        };
 
         // Old GNU objdump can show an RV32I zero padding word as two 16-bit rows.
         // Keep their display, but do not treat them as executable instructions.
@@ -177,6 +179,7 @@ void readDisassembly(Program& program, const Segment& segment, std::string_view 
             (text == "unimp" || text == ".short 0x0000" || text == ".2byte 0x0000")) {
             const auto wordPc = pc & ~std::uint32_t{3};
             if (withinFileCode(segment, wordPc, 4) && le32(program.text, wordPc - segment.address) == 0) {
+                appendInstruction();
                 continue;
             }
         }
@@ -196,6 +199,7 @@ void readDisassembly(Program& program, const Segment& segment, std::string_view 
                 badDisassembly("地址 " + hexAddress(pc) + " 的指令范围重叠");
             }
         }
+        appendInstruction();
         program.sourceMap.emplace_hint(next, pc, SourceLocation{line, std::move(text)});
     }
 

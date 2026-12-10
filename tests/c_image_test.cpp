@@ -28,18 +28,16 @@ constexpr std::string_view kDump =
     "   100a6:\t8082                \tret\r\n"
     "   100ac:\t00000013           \tnop\r\n"
     "000100B0 <_exit>:\r\n"
-    "000100b0 <_step_exit>:";
+    "000100b0 <_step_exit>:\r\n \t\r\n";
 
 constexpr std::string_view kDisplay =
-    "\ndemo.elf:     file format elf32-littleriscv\n"
-    "\n\nDisassembly of section .text:\n\n"
     "000100a0 <register_fini>:\n"
-    "   100a0:\t0001                \tnop\n"
-    "\n000100A2 <_start>:\n"
-    "   100a2:\t00600513           \tli\tx10,6 # 12000 <value>\n"
-    "   100a6:\t8082                \tret\n"
-    "   100ac:\t00000013           \tnop\n"
-    "000100B0 <_exit>:\n"
+    "000100a0:  0001      nop\n"
+    "000100a2 <_start>:\n"
+    "000100a2:  00600513  li x10,6\n"
+    "000100a6:  8082      ret\n"
+    "000100ac:  00000013  nop\n"
+    "000100b0 <_exit>:\n"
     "000100b0 <_step_exit>:";
 
 void check(bool value, std::string_view description) {
@@ -129,14 +127,14 @@ void loadsAndMapsImage() {
     expectedText.resize(kDataOffset + 4);
     check(program.text == expectedText, "RX file bytes including headers and rodata, then zeros");
     check(program.data == Bytes{0xab, 0x80, 0xcd, 0, 0, 0, 0, 0}, "initialized data and zero BSS");
-    check(program.disassembly == kDisplay, "original GNU headings and columns without CRLF or host path");
+    check(program.disassembly == kDisplay, "only labels and aligned address, encoding, instruction rows are displayed");
     check(program.sourceMap.size() == 4, "only displayed instruction rows have source locations");
-    check(program.sourceMap.at(0x100a0).line == 8 && program.sourceMap.at(0x100a0).text == "nop",
+    check(program.sourceMap.at(0x100a0).line == 2 && program.sourceMap.at(0x100a0).text == "nop",
           "compressed instruction points to the row below its function heading");
-    check(program.sourceMap.at(0x100a2).line == 11 && program.sourceMap.at(0x100a2).text == "li x10,6",
+    check(program.sourceMap.at(0x100a2).line == 4 && program.sourceMap.at(0x100a2).text == "li x10,6",
           "instruction below intervening heading, normalized without address comment");
-    check(program.sourceMap.at(0x100a6).line == 12 && program.sourceMap.at(0x100a6).text == "ret" &&
-              program.sourceMap.at(0x100ac).line == 13,
+    check(program.sourceMap.at(0x100a6).line == 5 && program.sourceMap.at(0x100a6).text == "ret" &&
+              program.sourceMap.at(0x100ac).line == 6,
           "mixed instruction lengths and a gap do not change displayed row indexes");
     check(program.symbols.size() == 4 && program.symbols.at("_start") == 0x100a2 &&
               program.symbols.at("register_fini") == 0x100a0 && program.symbols.at("_exit") == 0x100b0 &&
@@ -153,13 +151,15 @@ void loadsUncompressedWithGnuPadding() {
     put(elf, 36, 0);
     put(elf, 24, 0x100ac);
     const auto program = step::loadCImage(elf,
-        "/private/build/demo.elf:     file format elf32-littleriscv\n"
+        "face:     file format elf32-littleriscv\n"
         "   100a8:\t0000                \tunimp\n"
         "   100aa:\t0000                \t.short 0x0000\n"
         "   100ac:\t00000013           \tnop");
     check(program.compiled && !program.compressed, "RV32I ELF without RVC flag");
-    check(program.disassembly.find("/private/") == std::string::npos, "POSIX path removed");
-    check(program.sourceMap.size() == 1 && program.sourceMap.at(0x100ac).line == 4,
+    check(program.disassembly == "000100a8:  0000      unimp\n"
+                                 "000100aa:  0000      .short 0x0000\n"
+                                 "000100ac:  00000013  nop", "padding rows use the same columns");
+    check(program.sourceMap.size() == 1 && program.sourceMap.at(0x100ac).line == 3,
           "old GNU split zero padding is displayed but is not a breakpoint in RV32I");
 }
 

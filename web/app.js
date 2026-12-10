@@ -8,7 +8,7 @@ const editorTabs = Array.from($('editor-tabs').querySelectorAll('[role="tab"]'))
 const editorModes = {
   c: { label: 'C 源代码', hint: '编译并装载后，可在反汇编视图中设置断点。', load: '编译并装载' },
   asm: { label: '手写汇编', hint: '点击行号设置或取消断点。', load: '汇编并装载' },
-  disassembly: { label: '反汇编', hint: '函数标签 · 地址 · 机器码 · 指令。点击指令行的行号可设置断点。' },
+  disassembly: { label: '反汇编', hint: '地址 · 机器码 · 指令。函数标签单独显示，点击指令行的行号可设置断点。' },
 };
 const latchBlocks = Array.from(document.querySelectorAll('[data-latch]'));
 const stageColumns = Array.from(document.querySelectorAll('.stage-summary > li'), column => ({
